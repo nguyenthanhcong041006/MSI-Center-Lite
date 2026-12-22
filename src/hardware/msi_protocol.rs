@@ -123,17 +123,25 @@ pub fn parse_ec_version(raw: &[u8; 32]) -> Result<EcInfo, HardwareError> {
 
 pub fn parse_fan_rpms(raw: &[u8; 32]) -> Result<Vec<u16>, HardwareError> {
     validate_response(raw, "Get_Fan")?;
-    let mut rpms = Vec::new();
-    for ch in 0..FAN_CHANNELS {
+    let mut channels = [None::<u16>; FAN_CHANNELS];
+    for (ch, slot) in channels.iter_mut().enumerate() {
         let off = 1 + ch * 2;
         let value = u16::from_be_bytes([raw[off], raw[off + 1]]);
-        if value == 0x0000 || value == 0xFFFF {
-            continue;
-        }
-        let rpm = (FAN_RPM_DIVIDEND / u32::from(value)).min(u32::from(u16::MAX)) as u16;
-        rpms.push(rpm);
+        *slot = match value {
+            0xFFFF => None,
+            0x0000 => Some(0),
+            v => Some((FAN_RPM_DIVIDEND / u32::from(v)).min(u32::from(u16::MAX)) as u16),
+        };
     }
-    Ok(rpms)
+    // Keep channel positions for stopped (0 RPM) fans when a higher channel is spinning.
+    let last_spinning = channels.iter().rposition(|c| c.is_some_and(|rpm| rpm > 0));
+    let Some(end_idx) = last_spinning else {
+        return Ok(Vec::new());
+    };
+    Ok(channels[..=end_idx]
+        .iter()
+        .map(|c| c.unwrap_or(0))
+        .collect())
 }
 
 pub fn parse_temperatures(raw: &[u8; 32]) -> Result<Temperatures, HardwareError> {
@@ -281,6 +289,50 @@ mod tests {
         raw[7..9].copy_from_slice(&0x0000u16.to_be_bytes());
         let rpms = parse_fan_rpms(&raw).expect("valid fan payload");
         assert_eq!(rpms, vec![2962, 3000]);
+
+        // Fan 1 stopped (0x0000) while Fan 2 spins must preserve channel indices.
+        raw[1..3].copy_from_slice(&0x0000u16.to_be_bytes());
+        raw[3..5].copy_from_slice(&0x00A0u16.to_be_bytes());
+        assert_eq!(parse_fan_rpms(&raw).expect("fan1 stopped"), vec![0, 3000]);
+
+        // Tiny divisor clamps to u16::MAX without overflow.
+        raw[1..3].copy_from_slice(&0x0001u16.to_be_bytes());
+        raw[3..5].copy_from_slice(&0x0000u16.to_be_bytes());
+        assert_eq!(parse_fan_rpms(&raw).expect("clamped"), vec![u16::MAX]);
+
+        // All fans stopped returns empty vec.
+        let mut idle = [0u8; 32];
+        idle[0] = 0x01;
+        assert_eq!(parse_fan_rpms(&idle).expect("all stopped"), Vec::<u16>::new());
+    }
+
+    #[test]
+    fn rejects_invalid_ec_version_and_ff_temperature() {
+        let mut zero_ver = [0u8; 32];
+        zero_ver[0] = 0x01;
+        assert!(matches!(
+            parse_ec_version(&zero_ver),
+            Err(HardwareError::InvalidPayload(_))
+        ));
+
+        let mut bad_ascii = zero_ver;
+        bad_ascii[2..5].copy_from_slice(&[b'1', 0xFF, b'5']);
+        assert!(matches!(
+            parse_ec_version(&bad_ascii),
+            Err(HardwareError::InvalidPayload(_))
+        ));
+
+        let mut ff_temp = [0u8; 32];
+        ff_temp[0] = 0x01;
+        ff_temp[1] = 0xFF;
+        ff_temp[2] = 0xFF;
+        assert_eq!(
+            parse_temperatures(&ff_temp).expect("0xFF maps to None"),
+            Temperatures {
+                cpu_c: None,
+                gpu_c: None
+            }
+        );
     }
 
     #[test]

@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn find_rc_exe() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("rc.exe").arg("/?").output()
-        && (out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty())
-    {
-        return Some(PathBuf::from("rc.exe"));
-    }
+fn parse_sdk_version(name: &std::ffi::OsStr) -> Option<Vec<u32>> {
+    let s = name.to_str()?;
+    let parts: Option<Vec<u32>> = s.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
 
+fn find_rc_exe() -> Option<PathBuf> {
     let kits_bin = std::env::var_os("ProgramFiles(x86)")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"))
@@ -16,14 +16,24 @@ fn find_rc_exe() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(entries) = std::fs::read_dir(kits_bin) {
         for entry in entries.flatten() {
+            let ver = parse_sdk_version(&entry.file_name()).unwrap_or_default();
             let rc = entry.path().join("x64").join("rc.exe");
             if rc.is_file() {
-                candidates.push(rc);
+                candidates.push((ver, rc));
             }
         }
     }
-    candidates.sort();
-    candidates.pop()
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, rc)) = candidates.pop() {
+        return Some(rc);
+    }
+
+    if let Ok(out) = Command::new("rc.exe").arg("/?").output()
+        && (out.status.success() || !out.stdout.is_empty() || !out.stderr.is_empty())
+    {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    None
 }
 
 fn main() {
@@ -44,6 +54,10 @@ fn main() {
         "cargo:rustc-link-arg-bin=msi-center-lite=/MANIFESTINPUT:{}",
         manifest_path.display()
     );
+    // Delay-load non-KnownDLLs so SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) runs first.
+    println!("cargo:rustc-link-arg-bin=msi-center-lite=/DELAYLOAD:dwmapi.dll");
+    println!("cargo:rustc-link-arg-bin=msi-center-lite=/DELAYLOAD:powrprof.dll");
+    println!("cargo:rustc-link-arg-bin=msi-center-lite=delayimp.lib");
 
     let rc_path = manifest_dir.join("app.rc");
     let ico_path = manifest_dir.join("assets").join("app.ico");

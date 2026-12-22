@@ -5,13 +5,13 @@ use windows::Win32::Foundation::{
     E_ACCESSDENIED, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
     CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize, EOAC_NONE,
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetLBound,
-    SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
@@ -108,7 +108,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn init() -> Result<Self, HardwareError> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self {
                 should_uninit: true,
@@ -280,6 +280,12 @@ fn read_package32_from_out_params(out_params: &IWbemClassObject) -> Result<[u8; 
             ));
         }
 
+        let dims = SafeArrayGetDim(psa);
+        if dims != 1 {
+            return Err(HardwareError::InvalidPayload(format!(
+                "expected 1D SAFEARRAY for Bytes, got {dims}D"
+            )));
+        }
         let lbound =
             SafeArrayGetLBound(psa, 1).map_err(|e| map_win_err(e, "SafeArrayGetLBound"))?;
         let ubound =
@@ -290,6 +296,11 @@ fn read_package32_from_out_params(out_params: &IWbemClassObject) -> Result<[u8; 
             )));
         }
         let len = (i64::from(ubound) - i64::from(lbound) + 1) as usize;
+        if len != PACKAGE_LEN {
+            return Err(HardwareError::InvalidPayload(format!(
+                "expected {PACKAGE_LEN} bytes in SAFEARRAY, got {len}"
+            )));
+        }
 
         let (_lock, data_ptr) = SafeArrayLockGuard::lock(psa)?;
         if data_ptr.is_null() {
@@ -577,6 +588,7 @@ impl WmiTransport for MsiWmiClient {
 pub struct MsiHardware<T = MsiWmiClient> {
     transport: T,
     ec_info: EcInfo,
+    caps: HardwareCapabilities,
 }
 
 impl MsiHardware<MsiWmiClient> {
@@ -590,7 +602,62 @@ impl<T: WmiTransport> MsiHardware<T> {
     pub(crate) fn from_transport(transport: T) -> Result<Self, HardwareError> {
         let ec_raw = transport.invoke_get("Get_EC", None)?;
         let ec_info = parse_ec_version(&ec_raw)?;
-        Ok(Self { transport, ec_info })
+        let cl_reg = charge_limit_reg(&ec_info);
+
+        // Probe registers before enabling write capabilities on untested MSI EC generations.
+        let temperature = opt_or_access_denied(
+            transport
+                .invoke_get("Get_Temperature", Some(make_probe_input(0x00)))
+                .and_then(|raw| parse_temperatures(&raw)),
+        )?
+        .is_some();
+        let fan_rpm = opt_or_access_denied(
+            transport
+                .invoke_get("Get_Fan", Some(make_probe_input(0x00)))
+                .and_then(|raw| parse_fan_rpms(&raw)),
+        )?
+        .is_some();
+        let charge_limit = opt_or_access_denied(
+            transport
+                .invoke_get("Get_Data", Some(encode_get_data(cl_reg)))
+                .and_then(|raw| parse_charge_limit(&raw)),
+        )?
+        .is_some();
+        let cooler_boost = opt_or_access_denied(
+            transport
+                .invoke_get("Get_Data", Some(encode_get_data(EC_REG_COOLER_BOOST)))
+                .and_then(|raw| parse_cooler_boost(&raw)),
+        )?
+        .is_some();
+        let thermal_mode = opt_or_access_denied(
+            Self::read_thermal_state_from(&transport).and_then(parse_thermal_mode),
+        )?
+        .is_some();
+
+        Ok(Self {
+            transport,
+            ec_info,
+            caps: HardwareCapabilities {
+                charge_limit,
+                thermal_mode,
+                cooler_boost,
+                fan_rpm,
+                temperature,
+            },
+        })
+    }
+
+    fn read_reg_from(transport: &T, reg: u8) -> Result<u8, HardwareError> {
+        let raw = transport.invoke_get("Get_Data", Some(encode_get_data(reg)))?;
+        parse_data_byte(&raw, reg)
+    }
+
+    fn read_thermal_state_from(transport: &T) -> Result<ThermalState, HardwareError> {
+        Ok(ThermalState {
+            shift: Self::read_reg_from(transport, EC_REG_SHIFT_MODE)?,
+            fan_mode: Self::read_reg_from(transport, EC_REG_FAN_MODE)?,
+            super_battery: Self::read_reg_from(transport, EC_REG_SUPER_BATTERY)?,
+        })
     }
 
     pub fn ec_info(&self) -> &EcInfo {
@@ -598,10 +665,7 @@ impl<T: WmiTransport> MsiHardware<T> {
     }
 
     fn read_reg(&self, reg: u8) -> Result<u8, HardwareError> {
-        let raw = self
-            .transport
-            .invoke_get("Get_Data", Some(encode_get_data(reg)))?;
-        parse_data_byte(&raw, reg)
+        Self::read_reg_from(&self.transport, reg)
     }
 
     fn write_reg(&self, reg: u8, value: u8) -> Result<(), HardwareError> {
@@ -612,11 +676,7 @@ impl<T: WmiTransport> MsiHardware<T> {
     }
 
     fn read_thermal_state(&self) -> Result<ThermalState, HardwareError> {
-        Ok(ThermalState {
-            shift: self.read_reg(EC_REG_SHIFT_MODE)?,
-            fan_mode: self.read_reg(EC_REG_FAN_MODE)?,
-            super_battery: self.read_reg(EC_REG_SUPER_BATTERY)?,
-        })
+        Self::read_thermal_state_from(&self.transport)
     }
 }
 
@@ -630,13 +690,7 @@ fn opt_or_access_denied<U>(res: Result<U, HardwareError>) -> Result<Option<U>, H
 
 impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
     fn capabilities(&self) -> HardwareCapabilities {
-        HardwareCapabilities {
-            charge_limit: true,
-            thermal_mode: true,
-            cooler_boost: true,
-            fan_rpm: true,
-            temperature: true,
-        }
+        self.caps
     }
 
     fn read_telemetry(&self) -> Result<MsiTelemetry, HardwareError> {
@@ -681,6 +735,11 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
     }
 
     fn set_charge_limit(&self, limit: ChargeLimit) -> Result<(), HardwareError> {
+        if !self.caps.charge_limit {
+            return Err(HardwareError::UnsupportedModel(
+                "charge limit register not verified on this EC".to_string(),
+            ));
+        }
         let reg = charge_limit_reg(&self.ec_info);
         let _ = self
             .transport
@@ -698,6 +757,11 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
     }
 
     fn set_thermal_mode(&self, mode: ThermalMode) -> Result<(), HardwareError> {
+        if !self.caps.thermal_mode {
+            return Err(HardwareError::UnsupportedModel(
+                "thermal mode registers not verified on this EC".to_string(),
+            ));
+        }
         let current_eb = self.read_reg(EC_REG_SUPER_BATTERY)?;
         for (reg, val) in encode_thermal_writes(mode, current_eb) {
             self.write_reg(reg, val)?;
@@ -713,6 +777,11 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
     }
 
     fn set_cooler_boost(&self, on: bool) -> Result<(), HardwareError> {
+        if !self.caps.cooler_boost {
+            return Err(HardwareError::UnsupportedModel(
+                "cooler boost register not verified on this EC".to_string(),
+            ));
+        }
         let current = self.read_reg(EC_REG_COOLER_BOOST)?;
         let _ = self
             .transport
@@ -1015,5 +1084,106 @@ mod tests {
         assert!(text.contains("Get_AP[0x00]: 11 11"));
         assert!(text.contains("Get_BIOS[0x00]: 22 22"));
         assert!(text.contains("Get_Data[0xEF]: 33 33"));
+    }
+
+    #[test]
+    fn probes_capabilities_and_blocks_writes_for_unsupported_registers() {
+        let mock = MockTransport::modern_15();
+        mock.regs.borrow_mut().insert(0xD7, 0x00);
+        mock.regs.borrow_mut().insert(0xD2, 0x99);
+        let hw = MsiHardware::from_transport(mock).expect("init with partial caps");
+        let caps = hw.capabilities();
+        assert!(!caps.charge_limit);
+        assert!(!caps.thermal_mode);
+        assert!(caps.cooler_boost);
+        assert!(matches!(
+            hw.set_charge_limit(ChargeLimit::Balanced80),
+            Err(HardwareError::UnsupportedModel(_))
+        ));
+        assert!(matches!(
+            hw.set_thermal_mode(ThermalMode::Silent),
+            Err(HardwareError::UnsupportedModel(_))
+        ));
+    }
+
+    #[test]
+    fn reports_readback_mismatch_for_thermal_and_cooler_boost() {
+        let mut mock = MockTransport::modern_15();
+        mock.ignore_writes = true;
+        let hw = MsiHardware::from_transport(mock).expect("init mock");
+        assert!(matches!(
+            hw.set_thermal_mode(ThermalMode::Silent),
+            Err(HardwareError::WmiFailure(_))
+        ));
+        assert!(matches!(
+            hw.set_cooler_boost(true),
+            Err(HardwareError::WmiFailure(_))
+        ));
+    }
+
+    #[test]
+    fn gen1_routes_charge_limit_to_ef_and_read_telemetry_propagates_access_denied() {
+        struct Gen1AndDeniedTransport {
+            ec_flags: u8,
+            deny_temp: bool,
+        }
+        impl WmiTransport for Gen1AndDeniedTransport {
+            fn invoke_get(
+                &self,
+                method: &str,
+                input: Option<[u8; 32]>,
+            ) -> Result<[u8; 32], HardwareError> {
+                let mut out = [0u8; 32];
+                out[0] = 0x01;
+                match method {
+                    "Get_EC" => {
+                        out[1] = self.ec_flags;
+                        out[2..14].copy_from_slice(b"1552EMS1.118");
+                    }
+                    "Get_Temperature" if self.deny_temp => return Err(HardwareError::AccessDenied),
+                    "Get_Data" => {
+                        let reg = input.unwrap_or([0u8; 32])[0];
+                        out[1] = match reg {
+                            0xEF => 0xD0,
+                            0x98 => 0x02,
+                            0xD2 => 0xC0,
+                            0xD4 => 0x0D,
+                            0xEB => 0x80,
+                            _ => 0x00,
+                        };
+                    }
+                    _ => {}
+                }
+                Ok(out)
+            }
+            fn invoke_set(&self, _method: &str, _input: [u8; 32]) -> Result<[u8; 32], HardwareError> {
+                let mut out = [0u8; 32];
+                out[0] = 0x01;
+                Ok(out)
+            }
+        }
+
+        let gen1 = MsiHardware::from_transport(Gen1AndDeniedTransport {
+            ec_flags: 0x01,
+            deny_temp: false,
+        })
+        .expect("gen1 init");
+        assert!(gen1.capabilities().charge_limit);
+        assert_eq!(gen1.read_telemetry().unwrap().charge_limit, Some(ChargeLimit::Balanced80));
+
+        let denied = MsiHardware::from_transport(Gen1AndDeniedTransport {
+            ec_flags: 0x81,
+            deny_temp: true,
+        });
+        assert!(matches!(denied, Err(HardwareError::AccessDenied)));
+
+        assert!(matches!(
+            opt_or_access_denied::<u8>(Err(HardwareError::AccessDenied)),
+            Err(HardwareError::AccessDenied)
+        ));
+        assert_eq!(
+            opt_or_access_denied::<u8>(Err(HardwareError::InvalidPayload("bad".to_string()))),
+            Ok(None)
+        );
     }
 }

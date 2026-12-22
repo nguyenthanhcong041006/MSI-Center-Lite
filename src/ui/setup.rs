@@ -2,41 +2,42 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS,
-    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_NORMAL,
-    FW_SEMIBOLD, FillRect, GetMonitorInfoW, HBRUSH, HDC, HGDIOBJ, HFONT,
-    InvalidateRect, LineTo, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MoveToEx,
-    PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, DT_CENTER, DT_LEFT,
+    DT_PATH_ELLIPSIS, EndPaint, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, InvalidateRect, LineTo, MoveToEx,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW,
-    SW_SHOWNORMAL, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETICON, WM_SETTINGCHANGE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassExW, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETICON,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::w;
 
 use crate::platform::install::{self, APP_EXE_NAME, InstallOptions, StaComGuard};
-use crate::ui::popup::{WorkArea, apply_dwm_style, compute_centered_pos, is_dark_mode, scale_dip};
+use crate::ui::gdi::{
+    GdiObjGuard, MemDcGuard, SelectGuard, Theme, WM_MOUSELEAVE, apply_dwm_style,
+    compute_centered_pos, draw_round_box, draw_text_fmt, fill_rect, is_dark_mode, make_font,
+    scale_dip, theme_colors, work_area_for_cursor,
+};
 use crate::ui::tray::{self, IconGuard};
 
 const SETUP_WIDTH_DIP: i32 = 540;
 const SETUP_HEIGHT_DIP: i32 = 360;
 const SETUP_WIN_STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0);
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const VK_ESCAPE: usize = 0x1B;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupOutcome {
@@ -65,6 +66,7 @@ struct SetupState {
     install_dir: PathBuf,
     create_desktop_shortcut: bool,
     start_with_windows: bool,
+    dark_mode: bool,
     error_note: Option<String>,
     hits: Vec<SetupHit>,
     hover: Option<SetupAction>,
@@ -78,178 +80,13 @@ thread_local! {
     static SETUP_OUTCOME: RefCell<SetupOutcome> = const { RefCell::new(SetupOutcome::Canceled) };
 }
 
-#[derive(Clone, Copy)]
-struct SetupTheme {
-    bg: COLORREF,
-    header_bg: COLORREF,
-    control_bg: COLORREF,
-    hover: COLORREF,
-    active_bg: COLORREF,
-    border: COLORREF,
-    text: COLORREF,
-    muted: COLORREF,
-    accent: COLORREF,
-    accent_text: COLORREF,
-    danger_bg: COLORREF,
-    danger_text: COLORREF,
-}
-
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
-}
-
-fn setup_theme(dark: bool) -> SetupTheme {
-    if dark {
-        SetupTheme {
-            bg: rgb(20, 23, 29),
-            header_bg: rgb(15, 18, 23),
-            control_bg: rgb(27, 31, 39),
-            hover: rgb(35, 41, 51),
-            active_bg: rgb(23, 44, 62),
-            border: rgb(46, 53, 66),
-            text: rgb(238, 242, 247),
-            muted: rgb(138, 149, 166),
-            accent: rgb(72, 182, 255),
-            accent_text: rgb(11, 17, 24),
-            danger_bg: rgb(66, 28, 32),
-            danger_text: rgb(252, 146, 146),
-        }
-    } else {
-        SetupTheme {
-            bg: rgb(255, 255, 255),
-            header_bg: rgb(244, 246, 250),
-            control_bg: rgb(255, 255, 255),
-            hover: rgb(233, 238, 246),
-            active_bg: rgb(222, 238, 255),
-            border: rgb(210, 217, 228),
-            text: rgb(20, 24, 32),
-            muted: rgb(98, 109, 125),
-            accent: rgb(0, 103, 192),
-            accent_text: rgb(255, 255, 255),
-            danger_bg: rgb(252, 226, 226),
-            danger_text: rgb(164, 28, 28),
-        }
-    }
-}
-
-struct GdiGuard(HGDIOBJ);
-impl Drop for GdiGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(self.0);
-            }
-        }
-    }
-}
-
-struct DcGuard(HDC);
-impl Drop for DcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct SelGuard {
-    hdc: HDC,
-    prev: HGDIOBJ,
-}
-
-impl SelGuard {
-    unsafe fn select(hdc: HDC, obj: HGDIOBJ) -> Self {
-        Self {
-            hdc,
-            prev: unsafe { SelectObject(hdc, obj) },
-        }
-    }
-}
-
-impl Drop for SelGuard {
-    fn drop(&mut self) {
-        if !self.prev.is_invalid() {
-            unsafe {
-                let _ = SelectObject(self.hdc, self.prev);
-            }
-        }
-    }
-}
-
-#[inline(never)]
-fn make_font(height_px: i32, weight: i32) -> GdiGuard {
-    let f: HFONT = unsafe {
-        CreateFontW(
-            -height_px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    };
-    GdiGuard(f.into())
-}
-
-#[inline(never)]
-fn fill_rect(hdc: HDC, rect: RECT, color: COLORREF) {
-    let brush = GdiGuard(unsafe { CreateSolidBrush(color) }.into());
-    unsafe {
-        let _ = FillRect(hdc, &rect, HBRUSH(brush.0.0));
-    }
-}
-
-#[inline(never)]
-fn round_box(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, stroke: COLORREF) {
-    let brush = GdiGuard(unsafe { CreateSolidBrush(fill) }.into());
-    let pen = GdiGuard(unsafe { CreatePen(PS_SOLID, 1, stroke) }.into());
-    let _sb = unsafe { SelGuard::select(hdc, brush.0) };
-    let _sp = unsafe { SelGuard::select(hdc, pen.0) };
-    let _ = unsafe { RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius) };
-}
-
-#[inline(never)]
-fn draw_text_fmt(
-    hdc: HDC,
-    font: &GdiGuard,
-    text: &str,
-    mut rect: RECT,
-    color: COLORREF,
-    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
-        return;
-    }
-    let _sf = unsafe { SelGuard::select(hdc, font.0) };
-    unsafe {
-        let _ = SetTextColor(hdc, color);
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rect,
-            flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-    }
-}
-
 #[inline(never)]
 fn draw_checkbox(
-    hdc: HDC,
+    hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
     checked: bool,
     hovered: bool,
-    theme: SetupTheme,
+    theme: Theme,
     radius: i32,
 ) {
     let fill = if checked {
@@ -264,12 +101,12 @@ fn draw_checkbox(
     } else {
         theme.border
     };
-    round_box(hdc, rect, radius, fill, stroke);
+    draw_round_box(hdc, rect, radius, fill, stroke);
     if checked {
         let w = rect.right - rect.left;
         let h = rect.bottom - rect.top;
-        let pen = GdiGuard(unsafe { CreatePen(PS_SOLID, 2, theme.accent_text) }.into());
-        let _sp = unsafe { SelGuard::select(hdc, pen.0) };
+        let pen = GdiObjGuard(unsafe { CreatePen(PS_SOLID, 2, theme.accent_text) }.into());
+        let _sp = unsafe { SelectGuard::select(hdc, pen.0) };
         let x1 = rect.left + w / 4;
         let y1 = rect.top + h / 2;
         let x2 = rect.left + (w * 7) / 16;
@@ -287,23 +124,27 @@ fn draw_checkbox(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn paint_setup(
-    hdc_target: HDC,
+    hdc_target: windows::Win32::Graphics::Gdi::HDC,
     width: i32,
     height: i32,
     dpi: u32,
+    dark_mode: bool,
     install_dir: &str,
     create_shortcut: bool,
     start_with_windows: bool,
     error_note: Option<&str>,
     hover: Option<SetupAction>,
 ) -> Vec<SetupHit> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
     let s = |d: i32| scale_dip(d, dpi);
-    let theme = setup_theme(is_dark_mode());
+    let theme = theme_colors(dark_mode);
     let mut hits = Vec::new();
 
-    let mem_dc = DcGuard(unsafe { CreateCompatibleDC(Some(hdc_target)) });
-    let bmp = GdiGuard(unsafe { CreateCompatibleBitmap(hdc_target, width, height) }.into());
-    let _sel = unsafe { SelGuard::select(mem_dc.0, bmp.0) };
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(hdc_target)) });
+    let bmp = GdiObjGuard(unsafe { CreateCompatibleBitmap(hdc_target, width, height) }.into());
+    let _sel = unsafe { SelectGuard::select(mem_dc.0, bmp.0) };
     let hdc = mem_dc.0;
     unsafe {
         let _ = SetBkMode(hdc, TRANSPARENT);
@@ -315,7 +156,6 @@ fn paint_setup(
     let font_body = make_font(s(11), FW_NORMAL.0 as i32);
     let font_small = make_font(s(10), FW_NORMAL.0 as i32);
 
-    // Background + header band
     fill_rect(
         hdc,
         RECT {
@@ -335,7 +175,7 @@ fn paint_setup(
             right: width,
             bottom: header_h,
         },
-        theme.header_bg,
+        theme.sidebar,
     );
     fill_rect(
         hdc,
@@ -375,7 +215,7 @@ fn paint_setup(
     draw_text_fmt(
         hdc,
         &font_small,
-        "Choose any drive or folder to install the app",
+        "Choose a local fixed drive folder to install the app",
         RECT {
             left: pad + s(14),
             top: s(40),
@@ -410,7 +250,7 @@ fn paint_setup(
         right: width - pad - browse_w - s(8),
         bottom: y + box_h,
     };
-    round_box(hdc, path_rect, s(6), theme.control_bg, theme.border);
+    draw_round_box(hdc, path_rect, s(6), theme.control_bg, theme.border);
     draw_text_fmt(
         hdc,
         &font_body,
@@ -432,7 +272,7 @@ fn paint_setup(
         bottom: y + box_h,
     };
     let browse_hover = hover == Some(SetupAction::Browse);
-    round_box(
+    draw_round_box(
         hdc,
         browse_rect,
         s(6),
@@ -504,7 +344,7 @@ fn paint_setup(
             SetupAction::ToggleAutostart,
             start_with_windows,
             "Start with Windows",
-            "Launches minimized to system tray on logon (Admin)",
+            "Launches minimized to tray on logon (Admin-locked folder)",
         ),
     ];
     for (action, checked, title, sub) in options {
@@ -516,7 +356,7 @@ fn paint_setup(
         };
         let is_hover = hover == Some(action);
         if is_hover {
-            round_box(hdc, row_rect, s(6), theme.hover, theme.hover);
+            draw_round_box(hdc, row_rect, s(6), theme.hover, theme.hover);
         }
         let cb_rect = RECT {
             left: pad,
@@ -565,7 +405,7 @@ fn paint_setup(
             right: width - pad,
             bottom: height - s(66),
         };
-        round_box(hdc, err_rect, s(5), theme.danger_bg, theme.danger_bg);
+        draw_round_box(hdc, err_rect, s(5), theme.danger_fill, theme.danger_fill);
         draw_text_fmt(
             hdc,
             &font_small,
@@ -576,7 +416,7 @@ fn paint_setup(
                 right: err_rect.right - s(10),
                 bottom: err_rect.bottom,
             },
-            theme.danger_text,
+            theme.danger,
             DT_LEFT | DT_PATH_ELLIPSIS,
         );
     }
@@ -605,7 +445,7 @@ fn paint_setup(
         bottom: btn_y + btn_h,
     };
     let install_hover = hover == Some(SetupAction::Install);
-    round_box(
+    draw_round_box(
         hdc,
         install_rect,
         s(6),
@@ -640,7 +480,7 @@ fn paint_setup(
         bottom: btn_y + btn_h,
     };
     let portable_hover = hover == Some(SetupAction::RunPortable);
-    round_box(
+    draw_round_box(
         hdc,
         portable_rect,
         s(6),
@@ -818,6 +658,7 @@ unsafe extern "system" fn setup_wnd_proc(
                 cell.try_borrow().ok().and_then(|o| {
                     o.as_ref().map(|st| {
                         (
+                            st.dark_mode,
                             st.install_dir.to_string_lossy().into_owned(),
                             st.create_desktop_shortcut,
                             st.start_with_windows,
@@ -827,12 +668,13 @@ unsafe extern "system" fn setup_wnd_proc(
                     })
                 })
             });
-            if let Some((dir, shortcut, autostart, err, hover)) = snapshot {
+            if let Some((dark, dir, shortcut, autostart, err, hover)) = snapshot {
                 let hits = paint_setup(
                     hdc,
                     rc.right,
                     rc.bottom,
                     dpi,
+                    dark,
                     &dir,
                     shortcut,
                     autostart,
@@ -848,6 +690,22 @@ unsafe extern "system" fn setup_wnd_proc(
                 });
             }
             let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -911,12 +769,20 @@ unsafe extern "system" fn setup_wnd_proc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
-            apply_dwm_style(hwnd, is_dark_mode());
+            let dark = is_dark_mode();
+            SETUP_STATE.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut()
+                    && let Some(st) = opt.as_mut()
+                {
+                    st.dark_mode = dark;
+                }
+            });
+            apply_dwm_style(hwnd, dark);
             let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE {
+            if wparam.0 == usize::from(VK_ESCAPE.0) {
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
             LRESULT(0)
@@ -927,10 +793,14 @@ unsafe extern "system" fn setup_wnd_proc(
         }
         WM_DESTROY => {
             let outcome = SETUP_STATE
-                .with(|cell| cell.borrow_mut().take().map(|st| st.outcome))
+                .with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take().map(|st| st.outcome)))
                 .unwrap_or(SetupOutcome::Canceled);
-            SETUP_OUTCOME.with(|cell| *cell.borrow_mut() = outcome);
-            let _icon = SETUP_ICON.with(|cell| cell.borrow_mut().take());
+            SETUP_OUTCOME.with(|cell| {
+                if let Ok(mut out) = cell.try_borrow_mut() {
+                    *out = outcome;
+                }
+            });
+            let _icon = SETUP_ICON.with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take()));
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
@@ -981,18 +851,19 @@ pub fn run_setup_wizard(saved_install_dir: Option<&str>) -> Result<SetupOutcome,
             hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(icon.0.0 as isize)),
+            Some(LPARAM(icon.handle.0 as isize)),
         );
         let _ = SendMessageW(
             hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_BIG as usize)),
-            Some(LPARAM(icon.0.0 as isize)),
+            Some(LPARAM(icon.handle.0 as isize)),
         );
     }
     SETUP_ICON.with(|cell| *cell.borrow_mut() = Some(icon));
     SETUP_OUTCOME.with(|cell| *cell.borrow_mut() = SetupOutcome::Canceled);
 
+    let dark = is_dark_mode();
     let initial_dir = install::default_install_dir(saved_install_dir);
     SETUP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(SetupState {
@@ -1000,6 +871,7 @@ pub fn run_setup_wizard(saved_install_dir: Option<&str>) -> Result<SetupOutcome,
             install_dir: initial_dir,
             create_desktop_shortcut: true,
             start_with_windows: true,
+            dark_mode: dark,
             error_note: None,
             hits: Vec::new(),
             hover: None,
@@ -1008,7 +880,7 @@ pub fn run_setup_wizard(saved_install_dir: Option<&str>) -> Result<SetupOutcome,
         });
     });
 
-    apply_dwm_style(hwnd, is_dark_mode());
+    apply_dwm_style(hwnd, dark);
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let mut rc = RECT {
@@ -1021,36 +893,14 @@ pub fn run_setup_wizard(saved_install_dir: Option<&str>) -> Result<SetupOutcome,
     let outer_w = rc.right - rc.left;
     let outer_h = rc.bottom - rc.top;
 
-    let mut pt = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut pt) };
-    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    let mut mi = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let work = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-        WorkArea {
-            left: mi.rcWork.left,
-            top: mi.rcWork.top,
-            right: mi.rcWork.right,
-            bottom: mi.rcWork.bottom,
-        }
-    } else {
-        WorkArea {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1032,
-        }
-    };
-    let (x, y) = compute_centered_pos(work, outer_w, outer_h);
+    let (x, y) = compute_centered_pos(work_area_for_cursor(), outer_w, outer_h);
     let _ = unsafe { SetWindowPos(hwnd, None, x, y, outer_w, outer_h, SWP_NOZORDER) };
     let _ = unsafe { ShowWindow(hwnd, SW_SHOWNORMAL) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let _ = unsafe { TranslateMessage(&msg) };
         unsafe { DispatchMessageW(&msg) };
     }

@@ -1,12 +1,16 @@
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows::core::w;
 
 use crate::hardware::{ChargeLimit, ThermalMode};
 use crate::platform::power::CpuBoostMode;
+
+const MAX_CONFIG_BYTES: u32 = 64 * 1024;
+const MAX_INSTALL_DIR_BYTES: u32 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomModeConfig {
@@ -102,10 +106,8 @@ pub struct AppConfig {
     pub auto_switch_ac_dc: bool,
     pub ac_profile: PowerProfileConfig,
     pub dc_profile: PowerProfileConfig,
-    pub charge_limit: Option<ChargeLimit>,
     pub custom_modes: [CustomModeConfig; 3],
     pub active_custom_idx: usize,
-    pub install_dir: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -114,10 +116,8 @@ impl Default for AppConfig {
             auto_switch_ac_dc: false,
             ac_profile: PowerProfileConfig::default(),
             dc_profile: PowerProfileConfig::default(),
-            charge_limit: None,
             custom_modes: default_custom_modes(),
             active_custom_idx: 0,
-            install_dir: None,
         }
     }
 }
@@ -160,15 +160,6 @@ pub fn serialize(cfg: &AppConfig) -> String {
         "active_custom_idx={}",
         cfg.active_custom_idx.min(2)
     ));
-    if let Some(limit) = cfg.charge_limit {
-        lines.push(format!("charge_limit={}", limit.as_percent()));
-    }
-    if let Some(dir) = &cfg.install_dir {
-        let trimmed = dir.trim();
-        if !trimmed.is_empty() {
-            lines.push(format!("install_dir={trimmed}"));
-        }
-    }
     for (prefix, profile) in [("ac", &cfg.ac_profile), ("dc", &cfg.dc_profile)] {
         if let Some(t) = profile.thermal_mode {
             lines.push(format!("{prefix}.thermal_mode={}", format_thermal(t)));
@@ -231,12 +222,6 @@ pub fn deserialize(text: &str) -> AppConfig {
                 if let Ok(idx) = val.parse::<usize>() {
                     cfg.active_custom_idx = idx.min(2);
                 }
-            }
-            "charge_limit" => {
-                cfg.charge_limit = val.parse::<u8>().ok().and_then(ChargeLimit::from_percent);
-            }
-            "install_dir" => {
-                cfg.install_dir = (!val.is_empty()).then(|| val.to_string());
             }
             "ac.thermal_mode" => cfg.ac_profile.thermal_mode = val.parse().ok(),
             "ac.cooler_boost" => cfg.ac_profile.cooler_boost = val.parse().ok(),
@@ -328,11 +313,11 @@ impl Drop for RegKeyGuard {
     }
 }
 
-pub fn load() -> AppConfig {
+fn read_reg_sz(root: HKEY, name: windows::core::PCWSTR, max_bytes: u32) -> Option<String> {
     let mut hkey = HKEY::default();
     let err = unsafe {
         RegOpenKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             w!("Software\\MsiCenterLite"),
             None,
             KEY_READ,
@@ -340,38 +325,39 @@ pub fn load() -> AppConfig {
         )
     };
     if err != ERROR_SUCCESS {
-        return AppConfig::default();
+        return None;
     }
     let key_guard = RegKeyGuard(hkey);
 
+    let mut reg_type = REG_VALUE_TYPE(0);
     let mut byte_len: u32 = 0;
     let err = unsafe {
         RegQueryValueExW(
             key_guard.0,
-            w!("Config"),
+            name,
             None,
-            None,
+            Some(&mut reg_type),
             None,
             Some(&mut byte_len),
         )
     };
-    if err != ERROR_SUCCESS || byte_len == 0 {
-        return AppConfig::default();
+    if err != ERROR_SUCCESS || reg_type != REG_SZ || byte_len == 0 || byte_len > max_bytes {
+        return None;
     }
 
     let mut buf = vec![0u8; byte_len as usize];
     let err = unsafe {
         RegQueryValueExW(
             key_guard.0,
-            w!("Config"),
+            name,
             None,
-            None,
+            Some(&mut reg_type),
             Some(buf.as_mut_ptr()),
             Some(&mut byte_len),
         )
     };
-    if err != ERROR_SUCCESS {
-        return AppConfig::default();
+    if err != ERROR_SUCCESS || reg_type != REG_SZ {
+        return None;
     }
 
     let wide: Vec<u16> = buf[..byte_len as usize]
@@ -381,15 +367,14 @@ pub fn load() -> AppConfig {
         .map(|&c| u16::from_le_bytes(c))
         .take_while(|&ch| ch != 0)
         .collect();
-    let text = String::from_utf16_lossy(&wide);
-    deserialize(&text)
+    Some(String::from_utf16_lossy(&wide))
 }
 
-pub fn save(cfg: &AppConfig) -> Result<(), String> {
+fn write_reg_sz(root: HKEY, name: windows::core::PCWSTR, text: &str) -> Result<(), String> {
     let mut hkey = HKEY::default();
     let err = unsafe {
         RegCreateKeyExW(
-            HKEY_CURRENT_USER,
+            root,
             w!("Software\\MsiCenterLite"),
             None,
             None,
@@ -405,16 +390,41 @@ pub fn save(cfg: &AppConfig) -> Result<(), String> {
     }
     let key_guard = RegKeyGuard(hkey);
 
-    let text = serialize(cfg);
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
 
-    let err = unsafe { RegSetValueExW(key_guard.0, w!("Config"), None, REG_SZ, Some(&bytes)) };
+    let err = unsafe { RegSetValueExW(key_guard.0, name, None, REG_SZ, Some(&bytes)) };
     if err != ERROR_SUCCESS {
         return Err(format!("RegSetValueExW failed (error {})", err.0));
     }
     Ok(())
+}
+
+pub fn load() -> AppConfig {
+    read_reg_sz(HKEY_CURRENT_USER, w!("Config"), MAX_CONFIG_BYTES)
+        .map(|text| deserialize(&text))
+        .unwrap_or_default()
+}
+
+pub fn save(cfg: &AppConfig) -> Result<(), String> {
+    write_reg_sz(HKEY_CURRENT_USER, w!("Config"), &serialize(cfg))
+}
+
+/// Stored in HKLM so non-admin processes cannot poison the installer target path.
+pub fn load_install_dir() -> Option<String> {
+    read_reg_sz(HKEY_LOCAL_MACHINE, w!("InstallDir"), MAX_INSTALL_DIR_BYTES)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_install_dir(dir: &str) -> Result<(), String> {
+    let clean: String = dir.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return Err("Install directory cannot be empty".to_string());
+    }
+    write_reg_sz(HKEY_LOCAL_MACHINE, w!("InstallDir"), trimmed)
 }
 
 #[cfg(test)]
@@ -434,7 +444,6 @@ mod tests {
         };
         let cfg = AppConfig {
             auto_switch_ac_dc: true,
-            charge_limit: Some(ChargeLimit::Balanced80),
             ac_profile: PowerProfileConfig {
                 thermal_mode: Some(ThermalMode::Performance),
                 cooler_boost: Some(true),
@@ -451,21 +460,50 @@ mod tests {
             },
             custom_modes: custom,
             active_custom_idx: 1,
-            install_dir: Some(r"D:\Apps\MSI Center Lite".to_string()),
         };
         let text = serialize(&cfg);
         assert_eq!(deserialize(&text), cfg);
 
         assert_eq!(deserialize(""), AppConfig::default());
         let partial = deserialize(
-            "auto_switch_ac_dc=true\nactive_custom_idx=9\nbogus=123\ncharge_limit=99\nac.refresh_hz=0\ninstall_dir=   ",
+            "auto_switch_ac_dc=true\nactive_custom_idx=9\nbogus=123\ncharge_limit=99\nac.refresh_hz=0\ninstall_dir=D:\\Bad",
         );
         assert!(partial.auto_switch_ac_dc);
         assert_eq!(partial.active_custom_idx, 2);
-        assert_eq!(partial.charge_limit, None);
-        assert_eq!(partial.install_dir, None);
         assert_eq!(partial.ac_profile.refresh_hz, None);
         assert_eq!(partial.dc_profile, PowerProfileConfig::default());
         assert_eq!(partial.custom_modes, default_custom_modes());
+    }
+
+    #[test]
+    fn sanitizes_custom_mode_names_and_handles_partial_slots() {
+        assert_eq!(sanitize_name("Bad\nName=1\r!", "Custom 1"), "BadName1!");
+        assert_eq!(sanitize_name("   \r\n=  ", "Fallback"), "Fallback");
+        let long_unicode = "ChếĐộTùyChỉnhRấtDàiCủaTôi123";
+        assert_eq!(sanitize_name(long_unicode, "Fallback").chars().count(), 20);
+
+        let parsed = deserialize("custom.0.name=Quiet\ncustom.0.thermal_mode=silent");
+        assert_eq!(parsed.custom_modes[0].name, "Quiet");
+        assert_eq!(parsed.custom_modes[0].cpu_boost, None);
+        assert_eq!(parsed.custom_modes[0].refresh_hz, None);
+        assert_eq!(parsed.custom_modes[0].charge_limit, None);
+        // Untouched slot keeps defaults.
+        assert_eq!(parsed.custom_modes[2], default_custom_modes()[2]);
+    }
+
+    #[test]
+    fn formats_profile_summary_cleanly() {
+        assert_eq!(PowerProfileConfig::default().summary(), "Not configured");
+        let p = PowerProfileConfig {
+            thermal_mode: Some(ThermalMode::Performance),
+            cooler_boost: Some(true),
+            cpu_boost: Some(CpuBoostMode::Aggressive),
+            refresh_hz: Some(60),
+            charge_limit: Some(ChargeLimit::Balanced80),
+        };
+        assert_eq!(
+            p.summary(),
+            "Performance · Max Fan · Boost Aggr · 60 Hz · Cap 80%"
+        );
     }
 }

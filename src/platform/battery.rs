@@ -81,6 +81,7 @@ struct BatterySample {
     full_mwh: u32,
     capacity_mwh: Option<u32>,
     rate_mw: Option<i32>,
+    status_ok: bool,
     on_ac: bool,
     charging: bool,
 }
@@ -151,14 +152,23 @@ fn query_battery_handle(handle: HANDLE) -> Option<BatterySample> {
     .is_ok();
 
     Some(BatterySample {
-        design_mwh: info.DesignedCapacity,
-        full_mwh: info.FullChargedCapacity,
+        design_mwh: if info.DesignedCapacity == BATTERY_UNKNOWN_CAPACITY {
+            0
+        } else {
+            info.DesignedCapacity
+        },
+        full_mwh: if info.FullChargedCapacity == BATTERY_UNKNOWN_CAPACITY {
+            0
+        } else {
+            info.FullChargedCapacity
+        },
         capacity_mwh: status_ok
             .then_some(status.Capacity)
             .filter(|&c| c != BATTERY_UNKNOWN_CAPACITY),
         rate_mw: status_ok
             .then_some(status.Rate)
             .filter(|&r| r != BATTERY_UNKNOWN_RATE as i32),
+        status_ok,
         on_ac: status_ok && (status.PowerState & BATTERY_POWER_ON_LINE) != 0,
         charging: status_ok && (status.PowerState & BATTERY_CHARGING) != 0,
     })
@@ -210,7 +220,8 @@ fn read_ioctl_samples() -> Vec<BatterySample> {
                 None,
             )
         };
-        if required_size == 0 {
+        let min_size = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        if !(min_size..=65_536).contains(&required_size) {
             continue;
         }
 
@@ -267,7 +278,8 @@ pub fn read_battery() -> Option<BatteryTelemetry> {
     if unsafe { GetSystemPowerStatus(&mut sps) }.is_err() {
         return None;
     }
-    if sps.BatteryFlag == 128 {
+    let samples = read_ioctl_samples();
+    if sps.BatteryFlag == 128 || (sps.BatteryFlag == 255 && samples.is_empty()) {
         return None;
     }
 
@@ -285,16 +297,27 @@ pub fn read_battery() -> Option<BatteryTelemetry> {
         full_mwh: None,
     };
 
-    let samples = read_ioctl_samples();
     if !samples.is_empty() {
-        let total_design: u32 = samples.iter().map(|s| s.design_mwh).sum();
-        let total_full: u32 = samples.iter().map(|s| s.full_mwh).sum();
+        let total_design: u32 = samples
+            .iter()
+            .fold(0u32, |acc, s| acc.saturating_add(s.design_mwh));
+        let total_full: u32 = samples
+            .iter()
+            .fold(0u32, |acc, s| acc.saturating_add(s.full_mwh));
         let has_all_caps = samples.iter().all(|s| s.capacity_mwh.is_some());
-        let total_cap: Option<u32> =
-            has_all_caps.then(|| samples.iter().filter_map(|s| s.capacity_mwh).sum());
+        let total_cap: Option<u32> = has_all_caps.then(|| {
+            samples
+                .iter()
+                .filter_map(|s| s.capacity_mwh)
+                .fold(0u32, u32::saturating_add)
+        });
         let has_any_rate = samples.iter().any(|s| s.rate_mw.is_some());
-        let total_rate: Option<i32> =
-            has_any_rate.then(|| samples.iter().filter_map(|s| s.rate_mw).sum());
+        let total_rate: Option<i32> = has_any_rate.then(|| {
+            samples
+                .iter()
+                .filter_map(|s| s.rate_mw)
+                .fold(0i32, i32::saturating_add)
+        });
 
         telemetry.design_mwh = (total_design > 0).then_some(total_design);
         telemetry.full_mwh = (total_full > 0).then_some(total_full);
@@ -305,11 +328,9 @@ pub fn read_battery() -> Option<BatteryTelemetry> {
         {
             telemetry.percent = pct;
         }
-        if samples.iter().any(|s| s.on_ac) {
-            telemetry.on_ac = true;
-        }
-        if samples.iter().any(|s| s.charging) {
-            telemetry.charging = true;
+        if samples.iter().any(|s| s.status_ok) {
+            telemetry.on_ac = samples.iter().any(|s| s.status_ok && s.on_ac);
+            telemetry.charging = samples.iter().any(|s| s.status_ok && s.charging);
         }
     }
 

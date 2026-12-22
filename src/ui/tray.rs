@@ -22,13 +22,32 @@ pub const CMD_AUTOSTART: usize = 1002;
 pub const CMD_ELEVATE: usize = 1003;
 pub const CMD_EXIT: usize = 1004;
 
-pub struct IconGuard(pub HICON);
+pub struct IconGuard {
+    pub handle: HICON,
+    owned: bool,
+}
+
+impl IconGuard {
+    fn owned(handle: HICON) -> Self {
+        Self {
+            handle,
+            owned: true,
+        }
+    }
+
+    fn shared(handle: HICON) -> Self {
+        Self {
+            handle,
+            owned: false,
+        }
+    }
+}
 
 impl Drop for IconGuard {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if self.owned && !self.handle.is_invalid() {
             unsafe {
-                let _ = DestroyIcon(self.0);
+                let _ = DestroyIcon(self.handle);
             }
         }
     }
@@ -73,7 +92,7 @@ pub fn create_tray_icon() -> IconGuard {
         }
         && !handle.is_invalid()
     {
-        return IconGuard(HICON(handle.0));
+        return IconGuard::owned(HICON(handle.0));
     }
 
     const SIZE: usize = 32;
@@ -140,12 +159,12 @@ pub fn create_tray_icon() -> IconGuard {
             hbmColor: windows::Win32::Graphics::Gdi::HBITMAP(hbm_color.0.0),
         };
         if let Ok(icon) = unsafe { CreateIconIndirect(&info) } {
-            return IconGuard(icon);
+            return IconGuard::owned(icon);
         }
     }
 
     let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
-    IconGuard(fallback)
+    IconGuard::shared(fallback)
 }
 
 fn fill_tip(buf: &mut [u16; 128], tip: &str) {
@@ -191,7 +210,7 @@ impl TrayIcon {
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: self.icon.0,
+            hIcon: self.icon.handle,
             ..Default::default()
         };
         fill_tip(&mut nid.szTip, &self.tip);

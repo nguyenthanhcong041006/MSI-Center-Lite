@@ -1,3 +1,5 @@
+pub mod charts;
+pub mod gdi;
 pub mod popup;
 pub mod setup;
 pub mod tray;
@@ -9,10 +11,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE,
     HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
@@ -21,30 +20,37 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect,
     GetMessageW, ICON_BIG, ICON_SMALL, IDC_ARROW, KillTimer, LoadCursorW, MSG,
     PBT_APMPOWERSTATUSCHANGE, PostMessageW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER,
+    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
+    WS_POPUP, WS_SYSMENU,
 };
 use windows::core::w;
 
 use crate::config::{self, AppConfig, PowerProfileConfig, default_custom_modes};
 use crate::hardware::msi_wmi::{FallbackHardware, MsiHardware, running_msi_services};
-use crate::hardware::{ChargeLimit, LaptopHardware, ThermalMode};
+use crate::hardware::{ChargeLimit, HardwareCapabilities, LaptopHardware, ThermalMode};
 use crate::platform::power::CpuBoostMode;
 use crate::platform::{battery, display, power, startup};
 use crate::profile::{self, ProfileActions};
 
+use self::charts::TelemetryHistory;
+use self::gdi::{
+    WM_MOUSELEAVE, apply_dwm_style, compute_centered_pos, ensure_window_on_screen, is_dark_mode,
+    scale_dip, work_area_for_cursor,
+};
 use self::popup::{
-    HitRegion, RightTab, TelemetryHistory, UiAction, UiSnapshot, WINDOW_HEIGHT_DIP,
-    WINDOW_WIDTH_DIP, WorkArea, apply_dwm_style, compute_centered_pos, hit_test_region,
-    is_dark_mode, paint_window, scale_dip,
+    HitRegion, PaintFonts, RightTab, UiAction, UiSnapshot, WINDOW_HEIGHT_DIP, WINDOW_WIDTH_DIP,
+    hit_test_region, paint_window,
 };
 use self::tray::{
     CMD_AUTOSTART, CMD_ELEVATE, CMD_EXIT, CMD_OPEN, IconGuard, TrayIcon, WM_TRAYICON,
@@ -52,12 +58,10 @@ use self::tray::{
 
 const TIMER_POLL: usize = 1;
 const POLL_INTERVAL_MS: u32 = 1000;
-const WM_CLOSE_SELF: u32 = 0x0010;
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const VK_ESCAPE: usize = 0x1B;
-const MAIN_WIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(
-    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0,
-);
+const SERVICES_POLL_EVERY_TICKS: u32 = 15;
+const WM_SHOW_DASHBOARD: u32 = WM_APP + 2;
+const MAIN_WIN_STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
 
 struct MutexGuard(HANDLE);
 
@@ -69,32 +73,56 @@ impl Drop for MutexGuard {
     }
 }
 
+fn find_owner_window() -> Option<HWND> {
+    let hwnd = unsafe { FindWindowW(w!("MsiCenterLiteOwner"), None) }.ok()?;
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
 fn acquire_single_instance() -> Option<MutexGuard> {
-    let handle = unsafe { CreateMutexW(None, false, w!("Global\\MsiCenterLiteSingleInstance")) }
-        .or_else(|_| {
-            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
-                unsafe { CreateMutexW(None, false, w!("Local\\MsiCenterLiteSingleInstance")) }
-            } else {
-                Err(windows::core::Error::from_thread())
+    match unsafe { CreateMutexW(None, false, w!("Global\\MsiCenterLiteSingleInstance")) } {
+        Ok(handle) => {
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
             }
-        })
-        .ok()?;
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe {
-            let _ = CloseHandle(handle);
+            Some(MutexGuard(handle))
         }
-        return None;
+        Err(_) => {
+            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+                // If an elevated instance already owns the Global mutex/window, don't split-brain on Local\.
+                if find_owner_window().is_some() {
+                    return None;
+                }
+                let handle =
+                    unsafe { CreateMutexW(None, false, w!("Local\\MsiCenterLiteSingleInstance")) }
+                        .ok()?;
+                if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    return None;
+                }
+                Some(MutexGuard(handle))
+            } else {
+                None
+            }
+        }
     }
-    Some(MutexGuard(handle))
 }
 
 struct AppState {
     owner_hwnd: HWND,
     main_hwnd: HWND,
     taskbar_created_msg: u32,
-    hw: Box<dyn LaptopHardware>,
+    hw_caps: HardwareCapabilities,
     hw_error: Option<String>,
     is_elevated: bool,
+    dark_mode: bool,
+    autostart_enabled: bool,
+    cached_fonts: Option<(u32, PaintFonts)>,
+    poll_tick_count: u32,
     cfg: AppConfig,
     prev_on_ac: Option<bool>,
     snapshot: UiSnapshot,
@@ -105,68 +133,16 @@ struct AppState {
     custom_active: bool,
     pre_custom_cooler_boost: Option<bool>,
     tracking_mouse: bool,
-    dropdown_open: bool,
     window_visible: bool,
     placed_once: bool,
 }
 
 thread_local! {
-    // NEVER hold an APP_STATE borrow across Win32 calls that can dispatch window messages.
+    // NEVER hold an APP_STATE borrow across Win32 calls or WMI RPCs that can dispatch messages.
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
-    // Keep TrayIcon & window icon separate so Shell_NotifyIconW never conflicts with APP_STATE borrows.
+    static HARDWARE: RefCell<Option<Box<dyn LaptopHardware>>> = const { RefCell::new(None) };
     static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
     static WINDOW_ICON: RefCell<Option<IconGuard>> = const { RefCell::new(None) };
-}
-
-impl AppState {
-    fn refresh_snapshot(&mut self, note: Option<String>, record_history: bool) -> String {
-        let bat = battery::read_battery();
-        let on_ac = bat.as_ref().is_none_or(|b| b.on_ac);
-        let ec_telemetry = self.hw.read_telemetry().ok();
-        if record_history && let Some(ref t) = ec_telemetry {
-            self.history.push(t.cpu_temp_c, &t.fan_rpms);
-        }
-        let cpu_boost = power::get_cpu_boost(on_ac).ok();
-        let (current_hz, supported_hz) = match display::current_and_supported_hz() {
-            Ok((c, s)) => (Some(c), s),
-            Err(_) => (None, Vec::new()),
-        };
-        let services = running_msi_services();
-        let autostart_enabled = startup::is_autostart_enabled();
-
-        let tip = match (&bat, &ec_telemetry) {
-            (Some(b), Some(t)) => {
-                let temp = t
-                    .cpu_temp_c
-                    .map_or_else(|| "n/a".to_string(), |c| format!("{c}°C"));
-                format!("MSI Center Lite — {}% | {temp}", b.percent)
-            }
-            (Some(b), None) => format!("MSI Center Lite — {}%", b.percent),
-            _ => "MSI Center Lite".to_string(),
-        };
-
-        self.snapshot = UiSnapshot {
-            is_elevated: self.is_elevated,
-            caps: self.hw.capabilities(),
-            hw_error: self.hw_error.clone(),
-            running_msi_services: services,
-            ec_telemetry,
-            battery: bat,
-            cpu_boost,
-            current_hz,
-            supported_hz,
-            auto_switch: self.cfg.auto_switch_ac_dc,
-            autostart_enabled,
-            status_note: note,
-            active_tab: self.active_tab,
-            custom_modes: self.cfg.custom_modes.clone(),
-            active_custom_idx: self.cfg.active_custom_idx,
-            custom_active: self.custom_active,
-            ac_profile: self.cfg.ac_profile.clone(),
-            dc_profile: self.cfg.dc_profile.clone(),
-        };
-        tip
-    }
 }
 
 fn trim_working_set() {
@@ -185,17 +161,111 @@ fn update_tray_tooltip(tip: &str) {
     });
 }
 
-fn refresh_state_and_tooltip(note: Option<String>, record_history: bool) -> Option<(HWND, bool)> {
+fn build_tooltip(bat: Option<&battery::BatteryTelemetry>, ec: Option<&crate::hardware::MsiTelemetry>) -> String {
+    match (bat, ec) {
+        (Some(b), Some(t)) => {
+            let temp = t
+                .cpu_temp_c
+                .map_or_else(|| "n/a".to_string(), |c| format!("{c}°C"));
+            format!("MSI Center Lite — {}% | {temp}", b.percent)
+        }
+        (Some(b), None) => format!("MSI Center Lite — {}%", b.percent),
+        _ => "MSI Center Lite".to_string(),
+    }
+}
+
+/// Pure-memory snapshot sync for UI-only changes (tabs, custom slots, config edits).
+fn sync_ui_snapshot(note: Option<String>) -> Option<(HWND, bool)> {
+    APP_STATE.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = opt.as_mut()?;
+        st.snapshot.active_tab = st.active_tab;
+        st.snapshot.custom_modes = st.cfg.custom_modes.clone();
+        st.snapshot.active_custom_idx = st.cfg.active_custom_idx;
+        st.snapshot.custom_active = st.custom_active;
+        st.snapshot.auto_switch = st.cfg.auto_switch_ac_dc;
+        st.snapshot.autostart_enabled = st.autostart_enabled;
+        st.snapshot.ac_profile = st.cfg.ac_profile.clone();
+        st.snapshot.dc_profile = st.cfg.dc_profile.clone();
+        st.snapshot.status_note = note;
+        Some((st.main_hwnd, st.window_visible))
+    })
+}
+
+fn read_hw_telemetry() -> Option<crate::hardware::MsiTelemetry> {
+    HARDWARE.with(|cell| {
+        let Ok(opt) = cell.try_borrow() else {
+            return None;
+        };
+        opt.as_ref()?.read_telemetry().ok()
+    })
+}
+
+fn poll_telemetry(
+    note: Option<String>,
+    record_history: bool,
+    refresh_display: bool,
+    refresh_services: bool,
+    refresh_autostart: bool,
+) -> Option<(HWND, bool)> {
+    // Perform external Win32 / WMI queries without holding APP_STATE borrow.
+    let bat = battery::read_battery();
+    let on_ac = bat.as_ref().is_none_or(|b| b.on_ac);
+    let ec_telemetry = read_hw_telemetry();
+    let cpu_boost = power::get_cpu_boost(on_ac).ok();
+    let disp = refresh_display.then(|| display::current_and_supported_hz().ok());
+    let services = refresh_services.then(running_msi_services);
+    let autostart = refresh_autostart.then(startup::is_autostart_enabled);
+    let tip = build_tooltip(bat.as_ref(), ec_telemetry.as_ref());
+
     let info = APP_STATE.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
             return None;
         };
         let st = opt.as_mut()?;
-        let tip = st.refresh_snapshot(note, record_history);
-        Some((tip, st.main_hwnd, st.window_visible))
+        if record_history {
+            if let Some(ref t) = ec_telemetry {
+                st.history.push(t.cpu_temp_c, &t.fan_rpms, true);
+            } else {
+                st.history.push(None, &[], false);
+            }
+        }
+        if let Some(a) = autostart {
+            st.autostart_enabled = a;
+        }
+        let (current_hz, supported_hz) = match disp {
+            Some(Some((c, s))) => (Some(c), s),
+            Some(None) => (None, Vec::new()),
+            None => (st.snapshot.current_hz, st.snapshot.supported_hz.clone()),
+        };
+        let running_msi_services = services.unwrap_or_else(|| st.snapshot.running_msi_services.clone());
+
+        st.snapshot = UiSnapshot {
+            is_elevated: st.is_elevated,
+            caps: st.hw_caps,
+            hw_error: st.hw_error.clone(),
+            running_msi_services,
+            ec_telemetry,
+            battery: bat,
+            cpu_boost,
+            current_hz,
+            supported_hz,
+            auto_switch: st.cfg.auto_switch_ac_dc,
+            autostart_enabled: st.autostart_enabled,
+            status_note: note,
+            active_tab: st.active_tab,
+            custom_modes: st.cfg.custom_modes.clone(),
+            active_custom_idx: st.cfg.active_custom_idx,
+            custom_active: st.custom_active,
+            ac_profile: st.cfg.ac_profile.clone(),
+            dc_profile: st.cfg.dc_profile.clone(),
+        };
+        Some((st.main_hwnd, st.window_visible))
     })?;
-    update_tray_tooltip(&info.0);
-    Some((info.1, info.2))
+    update_tray_tooltip(&tip);
+    Some(info)
 }
 
 fn show_main_window() {
@@ -204,19 +274,21 @@ fn show_main_window() {
             return None;
         };
         let st = opt.as_mut()?;
-        let tip = st.refresh_snapshot(None, true);
         let first_place = !st.placed_once;
         st.placed_once = true;
         st.window_visible = true;
         st.hover_action = None;
-        Some((tip, st.main_hwnd, first_place))
+        st.poll_tick_count = 0;
+        let dark = is_dark_mode();
+        st.dark_mode = dark;
+        Some((st.main_hwnd, first_place, dark))
     });
-    let Some((tip, main_hwnd, first_place)) = prepared else {
+    let Some((main_hwnd, first_place, dark)) = prepared else {
         return;
     };
 
-    update_tray_tooltip(&tip);
-    apply_dwm_style(main_hwnd, is_dark_mode());
+    let _ = poll_telemetry(None, true, true, true, true);
+    apply_dwm_style(main_hwnd, dark);
 
     let dpi = unsafe { GetDpiForWindow(main_hwnd) }.max(96);
     let mut rc = RECT {
@@ -230,34 +302,10 @@ fn show_main_window() {
     let outer_h = rc.bottom - rc.top;
 
     if first_place {
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let work = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-            WorkArea {
-                left: mi.rcWork.left,
-                top: mi.rcWork.top,
-                right: mi.rcWork.right,
-                bottom: mi.rcWork.bottom,
-            }
-        } else {
-            WorkArea {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1032,
-            }
-        };
-        let (x, y) = compute_centered_pos(work, outer_w, outer_h);
+        let (x, y) = compute_centered_pos(work_area_for_cursor(), outer_w, outer_h);
         let _ = unsafe { SetWindowPos(main_hwnd, None, x, y, outer_w, outer_h, SWP_NOZORDER) };
     } else {
-        let _ = unsafe {
-            SetWindowPos(main_hwnd, None, 0, 0, outer_w, outer_h, SWP_NOMOVE | SWP_NOZORDER)
-        };
+        ensure_window_on_screen(main_hwnd, outer_w, outer_h);
     }
 
     let _ = unsafe { ShowWindow(main_hwnd, SW_SHOWNORMAL) };
@@ -278,6 +326,7 @@ fn hide_main_window() {
         st.window_visible = false;
         st.hover_action = None;
         st.tracking_mouse = false;
+        st.cached_fonts = None;
         Some(st.main_hwnd)
     });
 
@@ -303,35 +352,35 @@ fn toggle_main_window() {
 }
 
 fn apply_profile_actions(actions: &ProfileActions, now_on_ac: bool) -> Option<String> {
-    let mut first_err: Option<String> = None;
-    let ec_err = APP_STATE.with(|cell| {
+    let mut first_err: Option<String> = HARDWARE.with(|cell| {
         let Ok(opt) = cell.try_borrow() else {
             return None;
         };
-        let st = opt.as_ref()?;
+        let hw = opt.as_ref()?;
+        let caps = hw.capabilities();
         let mut err_msg = None;
         if let Some(mode) = actions.thermal_mode
-            && let Err(e) = st.hw.set_thermal_mode(mode)
+            && caps.thermal_mode
+            && let Err(e) = hw.set_thermal_mode(mode)
         {
             err_msg = Some(e.to_string());
         }
         if let Some(cb) = actions.cooler_boost
-            && let Err(e) = st.hw.set_cooler_boost(cb)
+            && caps.cooler_boost
+            && let Err(e) = hw.set_cooler_boost(cb)
             && err_msg.is_none()
         {
             err_msg = Some(e.to_string());
         }
         if let Some(limit) = actions.charge_limit
-            && let Err(e) = st.hw.set_charge_limit(limit)
+            && caps.charge_limit
+            && let Err(e) = hw.set_charge_limit(limit)
             && err_msg.is_none()
         {
             err_msg = Some(e.to_string());
         }
         err_msg
     });
-    if ec_err.is_some() {
-        first_err = ec_err;
-    }
 
     if let Some(boost) = actions.cpu_boost
         && let Err(e) = power::set_cpu_boost(now_on_ac, boost)
@@ -359,26 +408,27 @@ fn handle_power_change() {
         };
         let st = opt.as_mut()?;
         let prev = st.prev_on_ac.replace(now_on_ac);
-        profile::plan_transition(&st.cfg, prev, now_on_ac)
+        let transition = profile::plan_transition(&st.cfg, prev, now_on_ac);
+        if transition.is_some() {
+            st.custom_active = false;
+            st.pre_custom_cooler_boost = None;
+        }
+        transition
     });
 
+    let mut refresh_disp = false;
     if let Some(actions) = plan {
+        refresh_disp = actions.refresh_hz.is_some();
         let _ = apply_profile_actions(&actions, now_on_ac);
     }
 
-    if let Some((main_hwnd, true)) = refresh_state_and_tooltip(None, false) {
-        let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
-    }
-}
-
-fn set_dropdown_open(open: bool) {
-    APP_STATE.with(|cell| {
-        if let Ok(mut opt) = cell.try_borrow_mut()
-            && let Some(st) = opt.as_mut()
-        {
-            st.dropdown_open = open;
+    if let Some((main_hwnd, visible)) = poll_telemetry(None, false, refresh_disp, false, false) {
+        if visible {
+            let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+        } else {
+            trim_working_set();
         }
-    });
+    }
 }
 
 fn show_anchor_dropdown(anchor_rect: RECT, items: &[(usize, String, bool)]) -> Option<usize> {
@@ -393,9 +443,7 @@ fn show_anchor_dropdown(anchor_rect: RECT, items: &[(usize, String, bool)]) -> O
     };
     let _ = unsafe { ClientToScreen(main_hwnd, &mut pt) };
 
-    set_dropdown_open(true);
     let selected = tray::show_dropdown_menu(main_hwnd, pt.x, pt.y, items);
-    set_dropdown_open(false);
     let _ = unsafe { SetForegroundWindow(main_hwnd) };
     selected
 }
@@ -469,6 +517,10 @@ fn mutate_active_custom<F: FnOnce(&mut config::CustomModeConfig)>(f: F) -> Optio
 
 fn dispatch_action(action: UiAction, rect: RECT) {
     let mut note = None;
+    let mut need_poll = false;
+    let mut need_display = false;
+    let mut need_autostart = false;
+
     match action {
         UiAction::RelaunchAdmin => {
             if let Ok(()) = startup::relaunch_elevated() {
@@ -478,14 +530,14 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                         .and_then(|o| o.as_ref().map(|s| s.owner_hwnd))
                 });
                 if let Some(hwnd) = owner {
-                    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE_SELF, WPARAM(0), LPARAM(0)) };
+                    let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 }
                 return;
             }
             note = Some("Elevation canceled".to_string());
         }
         UiAction::SetThermal(mode) => {
-            note = APP_STATE.with(|cell| {
+            let prev = APP_STATE.with(|cell| {
                 let Ok(mut opt) = cell.try_borrow_mut() else {
                     return None;
                 };
@@ -500,56 +552,75 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                     .unwrap_or(false);
                 st.custom_active = false;
                 st.active_tab = RightTab::Monitor;
-                let mut err_msg = None;
-                if profile::should_disable_cooler_boost_on_leave_custom(was_custom, pre_cb, cur_cb)
-                    && st.hw.capabilities().cooler_boost
-                    && let Err(e) = st.hw.set_cooler_boost(false)
-                {
-                    err_msg = Some(e.to_string());
-                }
-                if let Err(e) = st.hw.set_thermal_mode(mode)
-                    && err_msg.is_none()
-                {
-                    err_msg = Some(e.to_string());
-                }
-                err_msg
+                Some((was_custom, pre_cb, cur_cb))
             });
+            if let Some((was_custom, pre_cb, cur_cb)) = prev {
+                note = HARDWARE.with(|cell| {
+                    let Ok(opt) = cell.try_borrow() else {
+                        return None;
+                    };
+                    let hw = opt.as_ref()?;
+                    let mut err_msg = None;
+                    if profile::should_disable_cooler_boost_on_leave_custom(
+                        was_custom, pre_cb, cur_cb,
+                    ) && hw.capabilities().cooler_boost
+                        && let Err(e) = hw.set_cooler_boost(false)
+                    {
+                        err_msg = Some(e.to_string());
+                    }
+                    if let Err(e) = hw.set_thermal_mode(mode)
+                        && err_msg.is_none()
+                    {
+                        err_msg = Some(e.to_string());
+                    }
+                    err_msg
+                });
+            }
+            need_poll = true;
         }
         UiAction::ToggleCoolerBoost => {
-            note = APP_STATE.with(|cell| {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref()
+                        .and_then(|s| s.snapshot.ec_telemetry.as_ref().and_then(|t| t.cooler_boost))
+                })
+            })
+            .unwrap_or(false);
+            note = HARDWARE.with(|cell| {
                 let Ok(opt) = cell.try_borrow() else {
                     return None;
                 };
-                let st = opt.as_ref()?;
-                let cur = st
-                    .snapshot
-                    .ec_telemetry
-                    .as_ref()
-                    .and_then(|t| t.cooler_boost)
-                    .unwrap_or(false);
-                st.hw.set_cooler_boost(!cur).err().map(|e| e.to_string())
+                opt.as_ref()?.set_cooler_boost(!cur).err().map(|e| e.to_string())
             });
+            if note.is_none() {
+                // Respect user's explicit Cooler Boost toggle when later leaving Custom Mode.
+                APP_STATE.with(|cell| {
+                    if let Ok(mut opt) = cell.try_borrow_mut()
+                        && let Some(st) = opt.as_mut()
+                    {
+                        st.pre_custom_cooler_boost = None;
+                    }
+                });
+            }
+            need_poll = true;
         }
         UiAction::SetChargeLimit(limit) => {
-            note = APP_STATE.with(|cell| {
-                let Ok(mut opt) = cell.try_borrow_mut() else {
+            note = HARDWARE.with(|cell| {
+                let Ok(opt) = cell.try_borrow() else {
                     return None;
                 };
-                let st = opt.as_mut()?;
-                match st.hw.set_charge_limit(limit) {
-                    Ok(()) => {
-                        st.cfg.charge_limit = Some(limit);
-                        config::save(&st.cfg).err()
-                    }
-                    Err(e) => Some(e.to_string()),
-                }
+                opt.as_ref()?.set_charge_limit(limit).err().map(|e| e.to_string())
             });
+            need_poll = true;
         }
         UiAction::OpenRefreshDropdown => {
             note = open_refresh_dropdown(rect);
+            need_poll = true;
+            need_display = true;
         }
         UiAction::OpenBoostDropdown => {
             note = open_boost_dropdown(rect);
+            need_poll = true;
         }
         UiAction::ToggleAutoSwitch => {
             note = APP_STATE.with(|cell| {
@@ -579,10 +650,11 @@ fn dispatch_action(action: UiAction, rect: RECT) {
             let target = APP_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
-                    .and_then(|o| o.as_ref().map(|s| !s.snapshot.autostart_enabled))
+                    .and_then(|o| o.as_ref().map(|s| !s.autostart_enabled))
             });
             if let Some(enable) = target {
                 note = startup::set_autostart(enable).err();
+                need_autostart = true;
             }
         }
         UiAction::SelectTab(tab) => {
@@ -607,25 +679,42 @@ fn dispatch_action(action: UiAction, rect: RECT) {
         }
         UiAction::ApplyActiveCustom => {
             let prepared = APP_STATE.with(|cell| {
-                let Ok(mut opt) = cell.try_borrow_mut() else {
+                let Ok(opt) = cell.try_borrow() else {
                     return None;
                 };
-                let st = opt.as_mut()?;
+                let st = opt.as_ref()?;
                 let mode = st.cfg.custom_modes[st.cfg.active_custom_idx.min(2)].clone();
                 let on_ac = st.snapshot.battery.as_ref().is_none_or(|b| b.on_ac);
-                if !st.custom_active {
-                    st.pre_custom_cooler_boost = st
-                        .snapshot
-                        .ec_telemetry
-                        .as_ref()
-                        .and_then(|t| t.cooler_boost);
-                }
-                st.custom_active = true;
-                Some((mode.name.clone(), ProfileActions::from_custom_mode(&mode), on_ac))
+                let cur_cb = st
+                    .snapshot
+                    .ec_telemetry
+                    .as_ref()
+                    .and_then(|t| t.cooler_boost);
+                Some((
+                    mode.name.clone(),
+                    ProfileActions::from_custom_mode(&mode),
+                    on_ac,
+                    st.custom_active,
+                    cur_cb,
+                ))
             });
-            if let Some((name, actions, on_ac)) = prepared {
-                note = apply_profile_actions(&actions, on_ac)
-                    .or_else(|| Some(format!("Applied {name}")));
+            if let Some((name, actions, on_ac, was_custom, cur_cb)) = prepared {
+                need_display = actions.refresh_hz.is_some();
+                let err = apply_profile_actions(&actions, on_ac);
+                if err.is_none() {
+                    APP_STATE.with(|cell| {
+                        if let Ok(mut opt) = cell.try_borrow_mut()
+                            && let Some(st) = opt.as_mut()
+                        {
+                            if !was_custom {
+                                st.pre_custom_cooler_boost = cur_cb;
+                            }
+                            st.custom_active = true;
+                        }
+                    });
+                }
+                note = err.or_else(|| Some(format!("Applied {name}")));
+                need_poll = true;
             }
         }
         UiAction::OpenCustomThermalDropdown => {
@@ -777,13 +866,18 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                     .and_then(|o| o.as_ref().map(|s| s.owner_hwnd))
             });
             if let Some(hwnd) = owner {
-                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE_SELF, WPARAM(0), LPARAM(0)) };
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
             return;
         }
     }
 
-    if let Some((main_hwnd, true)) = refresh_state_and_tooltip(note, false) {
+    let updated = if need_poll || need_autostart || need_display {
+        poll_telemetry(note, false, need_display, false, need_autostart)
+    } else {
+        sync_ui_snapshot(note)
+    };
+    if let Some((main_hwnd, true)) = updated {
         let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
     }
 }
@@ -815,19 +909,26 @@ unsafe extern "system" fn owner_wnd_proc(
     }
 
     match msg {
+        WM_SHOW_DASHBOARD => {
+            show_main_window();
+            LRESULT(0)
+        }
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
                 toggle_main_window();
             } else if ev == WM_RBUTTONUP {
-                let (elevated, autostart) = APP_STATE.with(|cell| {
-                    cell.try_borrow()
-                        .ok()
-                        .and_then(|o| {
-                            o.as_ref()
-                                .map(|s| (s.is_elevated, s.snapshot.autostart_enabled))
-                        })
-                        .unwrap_or((false, false))
+                let autostart = startup::is_autostart_enabled();
+                let elevated = APP_STATE.with(|cell| {
+                    let Ok(mut opt) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    if let Some(st) = opt.as_mut() {
+                        st.autostart_enabled = autostart;
+                        st.snapshot.autostart_enabled = autostart;
+                        return st.is_elevated;
+                    }
+                    false
                 });
                 tray::show_context_menu(hwnd, elevated, autostart);
             }
@@ -851,28 +952,39 @@ unsafe extern "system" fn owner_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_DISPLAYCHANGE => {
+            if let Some((main_hwnd, true)) = poll_telemetry(None, false, true, false, false) {
+                let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+            }
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
+            let dark = is_dark_mode();
             let main_info = APP_STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|o| o.as_ref().map(|s| (s.main_hwnd, s.window_visible)))
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                st.dark_mode = dark;
+                Some((st.main_hwnd, st.window_visible))
             });
             if let Some((main_hwnd, visible)) = main_info {
-                apply_dwm_style(main_hwnd, is_dark_mode());
+                apply_dwm_style(main_hwnd, dark);
                 if visible {
                     let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
                 }
             }
             LRESULT(0)
         }
-        WM_CLOSE_SELF => {
+        WM_CLOSE => {
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => {
-            let taken = APP_STATE.with(|cell| cell.borrow_mut().take());
-            let _tray = TRAY_ICON.with(|cell| cell.borrow_mut().take());
-            let _icon = WINDOW_ICON.with(|cell| cell.borrow_mut().take());
+            let taken = APP_STATE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take()));
+            let _tray = TRAY_ICON.with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take()));
+            let _icon = WINDOW_ICON.with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take()));
+            let _hw = HARDWARE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut o| o.take()));
             if let Some(st) = taken {
                 if st.window_visible {
                     let _ = unsafe { KillTimer(Some(st.main_hwnd), TIMER_POLL) };
@@ -900,23 +1012,60 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = unsafe { GetClientRect(hwnd, &mut rc) };
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
 
-            let data = APP_STATE.with(|cell| {
-                cell.try_borrow().ok().and_then(|o| {
-                    o.as_ref()
-                        .map(|s| (s.snapshot.clone(), s.history.clone(), s.hover_action))
-                })
+            let regions = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                if st.cached_fonts.as_ref().is_none_or(|(d, _)| *d != dpi) {
+                    st.cached_fonts = Some((dpi, PaintFonts::new(dpi)));
+                }
+                let fonts = &st.cached_fonts.as_ref()?.1;
+                Some(paint_window(
+                    hdc,
+                    rc.right,
+                    rc.bottom,
+                    dpi,
+                    st.dark_mode,
+                    fonts,
+                    &st.snapshot,
+                    &st.history,
+                    st.hover_action,
+                ))
             });
-            if let Some((snap, history, hover)) = data {
-                let regions = paint_window(hdc, rc.right, rc.bottom, dpi, &snap, &history, hover);
+            if let Some(regs) = regions {
                 APP_STATE.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut()
                         && let Some(st) = opt.as_mut()
                     {
-                        st.hit_regions = regions;
+                        st.hit_regions = regs;
                     }
                 });
             }
             let _ = unsafe { EndPaint(hwnd, &ps) };
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            APP_STATE.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut()
+                    && let Some(st) = opt.as_mut()
+                {
+                    st.cached_fonts = None;
+                }
+            });
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -980,10 +1129,22 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_POLL
-                && let Some((main_hwnd, true)) = refresh_state_and_tooltip(None, true)
-            {
-                let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+            if wparam.0 == TIMER_POLL {
+                let refresh_services = APP_STATE.with(|cell| {
+                    let Ok(mut opt) = cell.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(st) = opt.as_mut() else {
+                        return false;
+                    };
+                    st.poll_tick_count = st.poll_tick_count.wrapping_add(1);
+                    st.poll_tick_count.is_multiple_of(SERVICES_POLL_EVERY_TICKS)
+                });
+                if let Some((main_hwnd, true)) =
+                    poll_telemetry(None, true, false, refresh_services, false)
+                {
+                    let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+                }
             }
             LRESULT(0)
         }
@@ -999,7 +1160,7 @@ unsafe extern "system" fn main_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE {
+            if wparam.0 == usize::from(VK_ESCAPE.0) {
                 hide_main_window();
             }
             LRESULT(0)
@@ -1010,6 +1171,11 @@ unsafe extern "system" fn main_wnd_proc(
 
 pub fn run(start_minimized: bool) -> Result<(), String> {
     let Some(_mutex) = acquire_single_instance() else {
+        if !start_minimized
+            && let Some(owner) = find_owner_window()
+        {
+            let _ = unsafe { PostMessageW(Some(owner), WM_SHOW_DASHBOARD, WPARAM(0), LPARAM(0)) };
+        }
         return Ok(());
     };
 
@@ -1081,20 +1247,21 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
             main_hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_SMALL as usize)),
-            Some(LPARAM(win_icon.0.0 as isize)),
+            Some(LPARAM(win_icon.handle.0 as isize)),
         );
         let _ = SendMessageW(
             main_hwnd,
             WM_SETICON,
             Some(WPARAM(ICON_BIG as usize)),
-            Some(LPARAM(win_icon.0.0 as isize)),
+            Some(LPARAM(win_icon.handle.0 as isize)),
         );
     }
     WINDOW_ICON.with(|cell| {
         *cell.borrow_mut() = Some(win_icon);
     });
 
-    apply_dwm_style(main_hwnd, is_dark_mode());
+    let dark = is_dark_mode();
+    apply_dwm_style(main_hwnd, dark);
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let elevated = startup::is_elevated();
@@ -1105,6 +1272,10 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
             (Box::new(FallbackHardware::new(err)), Some(msg))
         }
     };
+    let hw_caps = hw.capabilities();
+    HARDWARE.with(|cell| {
+        *cell.borrow_mut() = Some(hw);
+    });
 
     let cfg = config::load();
     let prev_on_ac = battery::read_battery().map(|b| b.on_ac);
@@ -1115,7 +1286,7 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
 
     let initial_snapshot = UiSnapshot {
         is_elevated: elevated,
-        caps: hw.capabilities(),
+        caps: hw_caps,
         hw_error: hw_error.clone(),
         running_msi_services: Vec::new(),
         ec_telemetry: None,
@@ -1134,14 +1305,18 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
         dc_profile: cfg.dc_profile.clone(),
     };
 
-    let initial_tip = APP_STATE.with(|cell| {
-        let mut st = AppState {
+    APP_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(AppState {
             owner_hwnd,
             main_hwnd,
             taskbar_created_msg,
-            hw,
+            hw_caps,
             hw_error,
             is_elevated: elevated,
+            dark_mode: dark,
+            autostart_enabled: false,
+            cached_fonts: None,
+            poll_tick_count: 0,
             cfg,
             prev_on_ac,
             snapshot: initial_snapshot,
@@ -1152,15 +1327,12 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
             custom_active: false,
             pre_custom_cooler_boost: None,
             tracking_mouse: false,
-            dropdown_open: false,
             window_visible: false,
             placed_once: false,
-        };
-        let tip = st.refresh_snapshot(None, true);
-        *cell.borrow_mut() = Some(st);
-        tip
+        });
     });
-    update_tray_tooltip(&initial_tip);
+
+    let _ = poll_telemetry(None, true, true, true, true);
 
     if start_minimized {
         trim_working_set();
@@ -1169,7 +1341,7 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
     }
 
     let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         let _ = unsafe { TranslateMessage(&msg) };
         unsafe { DispatchMessageW(&msg) };
     }

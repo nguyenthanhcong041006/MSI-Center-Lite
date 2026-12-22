@@ -4,6 +4,10 @@
 use std::process::ExitCode;
 
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories, SetDllDirectoryW,
+};
+use windows::core::w;
 
 use msi_center_lite::hardware::msi_wmi::{MsiHardware, MsiWmiClient, running_msi_services};
 use msi_center_lite::hardware::{
@@ -246,13 +250,13 @@ fn run_task_cli(enable: bool) -> ExitCode {
 
 fn run_gui(force_setup: bool, portable: bool) -> ExitCode {
     if !portable {
-        let cfg = msi_center_lite::config::load();
+        let saved_dir = msi_center_lite::config::load_install_dir();
         let need_setup = force_setup
             || std::env::current_exe().ok().is_some_and(|exe| {
-                msi_center_lite::platform::install::should_run_setup(&exe, cfg.install_dir.as_deref())
+                msi_center_lite::platform::install::should_run_setup(&exe, saved_dir.as_deref())
             });
         if need_setup {
-            match msi_center_lite::ui::setup::run_setup_wizard(cfg.install_dir.as_deref()) {
+            match msi_center_lite::ui::setup::run_setup_wizard(saved_dir.as_deref()) {
                 Ok(msi_center_lite::ui::setup::SetupOutcome::InstalledAndLaunched)
                 | Ok(msi_center_lite::ui::setup::SetupOutcome::Canceled) => {
                     return ExitCode::SUCCESS;
@@ -276,6 +280,12 @@ fn run_gui(force_setup: bool, portable: bool) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // Lock dynamic DLL searches to System32 to block DLL hijacking from Downloads or install dirs.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
         return run_gui(false, false);

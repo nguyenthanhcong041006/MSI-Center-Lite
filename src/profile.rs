@@ -70,7 +70,6 @@ mod tests {
     fn sample_cfg() -> AppConfig {
         AppConfig {
             auto_switch_ac_dc: true,
-            charge_limit: None,
             ac_profile: PowerProfileConfig {
                 thermal_mode: Some(ThermalMode::Performance),
                 cooler_boost: Some(false),
@@ -115,6 +114,17 @@ mod tests {
         );
         assert_eq!(
             plan_transition(&cfg, Some(false), true),
+            Some(ProfileActions {
+                thermal_mode: Some(ThermalMode::Performance),
+                cooler_boost: Some(false),
+                cpu_boost: Some(CpuBoostMode::Aggressive),
+                refresh_hz: Some(60),
+                charge_limit: Some(ChargeLimit::Balanced80),
+            })
+        );
+        // First transition with unknown previous power state also applies target profile.
+        assert_eq!(
+            plan_transition(&cfg, None, true),
             Some(ProfileActions {
                 thermal_mode: Some(ThermalMode::Performance),
                 cooler_boost: Some(false),

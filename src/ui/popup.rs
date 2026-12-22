@@ -1,125 +1,29 @@
-use std::collections::VecDeque;
-use std::mem::size_of;
-
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CLEARTYPE_QUALITY, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetStockObject, HBRUSH, HDC, HGDIOBJ, HFONT, LineTo, MoveToEx, NULL_PEN, PS_DOT, PS_SOLID,
-    Polygon, Polyline, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_LEFT, DT_RIGHT, FW_BOLD,
+    FW_NORMAL, FW_SEMIBOLD, HDC, SRCCOPY, SetBkMode, TRANSPARENT,
 };
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
-};
-use windows::core::w;
 
 use crate::config::{CustomModeConfig, PowerProfileConfig};
 use crate::hardware::{ChargeLimit, HardwareCapabilities, MsiTelemetry, ThermalMode};
 use crate::platform::battery::BatteryTelemetry;
 use crate::platform::power::CpuBoostMode;
+use crate::ui::charts::{
+    HISTORY_LEN, TelemetryHistory, compute_rpm_y_max, draw_series, format_rpm_tick,
+    map_u8_deque_to_points, map_u16_deque_to_points,
+};
+use crate::ui::gdi::{
+    GdiObjGuard, MemDcGuard, SelectGuard, Theme, draw_line, draw_round_box, draw_text_fmt,
+    fill_rect, make_font, rgb, scale_dip, theme_colors,
+};
 
 pub const WINDOW_WIDTH_DIP: i32 = 860;
 pub const WINDOW_HEIGHT_DIP: i32 = 580;
-pub const HISTORY_LEN: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTab {
     Monitor,
     CustomModes,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WorkArea {
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TelemetryHistory {
-    pub cpu_temps: VecDeque<u8>,
-    pub fan1_rpms: VecDeque<u16>,
-    pub fan2_rpms: VecDeque<u16>,
-}
-
-impl TelemetryHistory {
-    pub fn push(&mut self, cpu_temp: Option<u8>, fans: &[u16]) {
-        if let Some(t) = cpu_temp {
-            if self.cpu_temps.len() >= HISTORY_LEN {
-                self.cpu_temps.pop_front();
-            }
-            self.cpu_temps.push_back(t);
-        }
-        if !fans.is_empty() {
-            if self.fan1_rpms.len() >= HISTORY_LEN {
-                self.fan1_rpms.pop_front();
-            }
-            self.fan1_rpms.push_back(fans[0]);
-            if self.fan2_rpms.len() >= HISTORY_LEN {
-                self.fan2_rpms.pop_front();
-            }
-            self.fan2_rpms.push_back(fans.get(1).copied().unwrap_or(0));
-        }
-    }
-}
-
-pub fn scale_dip(dip: i32, dpi: u32) -> i32 {
-    let dpi = dpi.max(96) as i64;
-    (((i64::from(dip) * dpi) + 48) / 96) as i32
-}
-
-pub fn compute_centered_pos(work: WorkArea, width: i32, height: i32) -> (i32, i32) {
-    let avail_w = (work.right - work.left - width).max(0);
-    let avail_h = (work.bottom - work.top - height).max(0);
-    (work.left + avail_w / 2, work.top + avail_h / 2)
-}
-
-pub fn compute_rpm_y_max(fan1: &[u16], fan2: &[u16]) -> u32 {
-    let peak = fan1
-        .iter()
-        .chain(fan2.iter())
-        .copied()
-        .max()
-        .unwrap_or(0) as u32;
-    let min_max = 4000u32;
-    if peak <= min_max {
-        return min_max;
-    }
-    peak.div_ceil(2000) * 2000
-}
-
-pub fn map_series_to_points(
-    values: &[f32],
-    max_points: usize,
-    y_min: f32,
-    y_max: f32,
-    plot: RECT,
-) -> Vec<POINT> {
-    if values.is_empty() || max_points < 2 {
-        return Vec::new();
-    }
-    let w = (plot.right - plot.left).max(1) as f32;
-    let h = (plot.bottom - plot.top).max(1) as f32;
-    let span = (y_max - y_min).max(1.0);
-    let step_x = w / (max_points - 1) as f32;
-    let start_idx = max_points.saturating_sub(values.len());
-
-    values
-        .iter()
-        .enumerate()
-        .map(|(i, &val)| {
-            let x = plot.left as f32 + (start_idx + i) as f32 * step_x;
-            let norm = ((val - y_min) / span).clamp(0.0, 1.0);
-            let y = plot.bottom as f32 - norm * h;
-            POINT {
-                x: (x.round() as i32).clamp(plot.left, plot.right),
-                y: (y.round() as i32).clamp(plot.top, plot.bottom),
-            }
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,259 +79,56 @@ pub struct HitRegion {
     pub enabled: bool,
 }
 
-#[derive(Clone, Copy)]
-struct Theme {
-    bg: COLORREF,
-    sidebar: COLORREF,
-    control_bg: COLORREF,
-    hover: COLORREF,
-    active_bg: COLORREF,
-    border: COLORREF,
-    grid: COLORREF,
-    text: COLORREF,
-    muted: COLORREF,
-    accent: COLORREF,
-    accent_fill: COLORREF,
-    accent_text: COLORREF,
-    green: COLORREF,
-    green_fill: COLORREF,
-    amber: COLORREF,
-    amber_fill: COLORREF,
-    danger: COLORREF,
-    danger_fill: COLORREF,
-    track: COLORREF,
-    warn_bg: COLORREF,
-    warn_text: COLORREF,
+pub struct PaintFonts {
+    brand: GdiObjGuard,
+    kpi: GdiObjGuard,
+    section: GdiObjGuard,
+    title: GdiObjGuard,
+    body: GdiObjGuard,
+    small: GdiObjGuard,
+    axis: GdiObjGuard,
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF(u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16))
-}
-
-struct RegKeyGuard(HKEY);
-
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = RegCloseKey(self.0);
+impl PaintFonts {
+    pub fn new(dpi: u32) -> Self {
+        let s = |d: i32| scale_dip(d, dpi);
+        Self {
+            brand: make_font(s(16), FW_BOLD.0 as i32),
+            kpi: make_font(s(26), FW_BOLD.0 as i32),
+            section: make_font(s(9), FW_BOLD.0 as i32),
+            title: make_font(s(12), FW_SEMIBOLD.0 as i32),
+            body: make_font(s(11), FW_NORMAL.0 as i32),
+            small: make_font(s(10), FW_NORMAL.0 as i32),
+            axis: make_font(s(9), FW_NORMAL.0 as i32),
         }
     }
 }
 
-pub fn is_dark_mode() -> bool {
-    let mut hkey = HKEY::default();
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            None,
-            KEY_READ,
-            &mut hkey,
-        )
-    }
-    .is_err()
-    {
-        return true;
-    }
-    let guard = RegKeyGuard(hkey);
-    let mut val: u32 = 0;
-    let mut size = size_of::<u32>() as u32;
-    if unsafe {
-        RegQueryValueExW(
-            guard.0,
-            w!("AppsUseLightTheme"),
-            None,
-            None,
-            Some((&mut val as *mut u32).cast()),
-            Some(&mut size),
-        )
-    }
-    .is_err()
-    {
-        return true;
-    }
-    val == 0
-}
-
-fn theme_colors(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            bg: rgb(20, 23, 29),
-            sidebar: rgb(15, 18, 23),
-            control_bg: rgb(27, 31, 39),
-            hover: rgb(32, 37, 46),
-            active_bg: rgb(23, 44, 62),
-            border: rgb(42, 48, 59),
-            grid: rgb(33, 38, 47),
-            text: rgb(238, 242, 247),
-            muted: rgb(138, 149, 166),
-            accent: rgb(72, 182, 255),
-            accent_fill: rgb(24, 52, 74),
-            accent_text: rgb(11, 17, 24),
-            green: rgb(62, 207, 142),
-            green_fill: rgb(22, 54, 44),
-            amber: rgb(246, 185, 62),
-            amber_fill: rgb(64, 50, 22),
-            danger: rgb(235, 87, 87),
-            danger_fill: rgb(66, 28, 32),
-            track: rgb(40, 46, 56),
-            warn_bg: rgb(56, 44, 18),
-            warn_text: rgb(252, 211, 108),
-        }
-    } else {
-        Theme {
-            bg: rgb(255, 255, 255),
-            sidebar: rgb(244, 246, 250),
-            control_bg: rgb(255, 255, 255),
-            hover: rgb(233, 238, 246),
-            active_bg: rgb(222, 238, 255),
-            border: rgb(216, 222, 232),
-            grid: rgb(235, 239, 245),
-            text: rgb(20, 24, 32),
-            muted: rgb(98, 109, 125),
-            accent: rgb(0, 103, 192),
-            accent_fill: rgb(216, 234, 252),
-            accent_text: rgb(255, 255, 255),
-            green: rgb(20, 148, 86),
-            green_fill: rgb(214, 244, 228),
-            amber: rgb(196, 124, 8),
-            amber_fill: rgb(254, 238, 204),
-            danger: rgb(204, 46, 42),
-            danger_fill: rgb(252, 222, 222),
-            track: rgb(216, 222, 230),
-            warn_bg: rgb(255, 244, 208),
-            warn_text: rgb(120, 74, 0),
-        }
-    }
-}
-
-pub fn apply_dwm_style(hwnd: HWND, dark: bool) {
-    let dark_val: i32 = i32::from(dark);
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&dark_val as *const i32).cast(),
-            size_of::<i32>() as u32,
-        )
-    };
-}
-
-struct GdiObjGuard(HGDIOBJ);
-
-impl Drop for GdiObjGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(self.0);
-            }
-        }
-    }
-}
-
-struct MemDcGuard(HDC);
-
-impl Drop for MemDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
-}
-
-struct SelectGuard {
+struct PaintCtx<'a> {
     hdc: HDC,
-    prev: HGDIOBJ,
+    dpi: u32,
+    theme: Theme,
+    fonts: &'a PaintFonts,
+    snap: &'a UiSnapshot,
+    hover: Option<UiAction>,
 }
 
-impl SelectGuard {
-    unsafe fn select(hdc: HDC, obj: HGDIOBJ) -> Self {
-        let prev = unsafe { SelectObject(hdc, obj) };
-        Self { hdc, prev }
+impl PaintCtx<'_> {
+    fn s(&self, dip: i32) -> i32 {
+        scale_dip(dip, self.dpi)
     }
-}
 
-impl Drop for SelectGuard {
-    fn drop(&mut self) {
-        if !self.prev.is_invalid() {
-            unsafe {
-                let _ = SelectObject(self.hdc, self.prev);
-            }
-        }
+    #[inline(never)]
+    fn text(
+        &self,
+        font: &GdiObjGuard,
+        text: &str,
+        rect: RECT,
+        color: COLORREF,
+        align: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    ) {
+        draw_text_fmt(self.hdc, font, text, rect, color, align);
     }
-}
-
-fn make_font(height_px: i32, weight: i32) -> GdiObjGuard {
-    let font: HFONT = unsafe {
-        CreateFontW(
-            -height_px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    };
-    GdiObjGuard(font.into())
-}
-
-#[inline(never)]
-fn draw_text(
-    hdc: HDC,
-    text: &str,
-    mut rect: RECT,
-    color: COLORREF,
-    align: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    if wide.is_empty() {
-        return;
-    }
-    unsafe {
-        let _ = SetTextColor(hdc, color);
-        let _ = DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rect,
-            align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-        );
-    }
-}
-
-#[inline(never)]
-fn fill_rect(hdc: HDC, rect: RECT, color: COLORREF) {
-    let brush = GdiObjGuard(unsafe { CreateSolidBrush(color) }.into());
-    unsafe {
-        let _ = FillRect(hdc, &rect, HBRUSH(brush.0.0));
-    }
-}
-
-#[inline(never)]
-fn draw_round_box(hdc: HDC, rect: RECT, radius: i32, fill: COLORREF, stroke: COLORREF) {
-    let brush = GdiObjGuard(unsafe { CreateSolidBrush(fill) }.into());
-    let pen = GdiObjGuard(unsafe { CreatePen(PS_SOLID, 1, stroke) }.into());
-    let _sel_b = unsafe { SelectGuard::select(hdc, brush.0) };
-    let _sel_p = unsafe { SelectGuard::select(hdc, pen.0) };
-    let _ = unsafe { RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius) };
-}
-
-#[inline(never)]
-fn draw_line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: COLORREF, dotted: bool) {
-    let style = if dotted { PS_DOT } else { PS_SOLID };
-    let pen = GdiObjGuard(unsafe { CreatePen(style, 1, color) }.into());
-    let _sel = unsafe { SelectGuard::select(hdc, pen.0) };
-    let _ = unsafe { MoveToEx(hdc, x1, y1, None) };
-    let _ = unsafe { LineTo(hdc, x2, y2) };
 }
 
 #[inline(never)]
@@ -484,9 +185,9 @@ fn draw_dropdown_box(
             theme.border
         },
     );
-    let _f = unsafe { SelectGuard::select(hdc, font.0) };
-    draw_text(
+    draw_text_fmt(
         hdc,
+        font,
         label,
         RECT {
             left: rect.left + s(10),
@@ -497,8 +198,9 @@ fn draw_dropdown_box(
         if enabled { theme.text } else { theme.muted },
         DT_LEFT,
     );
-    draw_text(
+    draw_text_fmt(
         hdc,
+        font,
         "▾",
         RECT {
             left: rect.right - s(20),
@@ -511,118 +213,12 @@ fn draw_dropdown_box(
     );
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn draw_series(
-    hdc: HDC,
-    plot: RECT,
-    pts: &[POINT],
-    stroke: COLORREF,
-    area_fill: Option<COLORREF>,
-    line_width: i32,
-    dot_r: i32,
-) {
-    if pts.is_empty() {
-        return;
-    }
-    if pts.len() >= 2 {
-        if let Some(fill_col) = area_fill {
-            let mut poly = Vec::with_capacity(pts.len() + 2);
-            poly.push(POINT {
-                x: pts[0].x,
-                y: plot.bottom,
-            });
-            poly.extend_from_slice(pts);
-            poly.push(POINT {
-                x: pts[pts.len() - 1].x,
-                y: plot.bottom,
-            });
-            let brush = GdiObjGuard(unsafe { CreateSolidBrush(fill_col) }.into());
-            let null_pen = unsafe { GetStockObject(NULL_PEN) };
-            let _sb = unsafe { SelectGuard::select(hdc, brush.0) };
-            let _sp = unsafe { SelectGuard::select(hdc, null_pen) };
-            let _ = unsafe { Polygon(hdc, &poly) };
-        }
-        let pen = GdiObjGuard(unsafe { CreatePen(PS_SOLID, line_width, stroke) }.into());
-        let _sp = unsafe { SelectGuard::select(hdc, pen.0) };
-        let _ = unsafe { Polyline(hdc, pts) };
-    }
-
-    let last = pts[pts.len() - 1];
-    let brush = GdiObjGuard(unsafe { CreateSolidBrush(stroke) }.into());
-    let null_pen = unsafe { GetStockObject(NULL_PEN) };
-    let _sb = unsafe { SelectGuard::select(hdc, brush.0) };
-    let _sp = unsafe { SelectGuard::select(hdc, null_pen) };
-    let _ = unsafe {
-        Ellipse(
-            hdc,
-            last.x - dot_r,
-            last.y - dot_r,
-            last.x + dot_r,
-            last.y + dot_r,
-        )
-    };
-}
-
 fn format_boost_short(mode: Option<CpuBoostMode>) -> &'static str {
     match mode {
         Some(CpuBoostMode::Disabled) => "Disabled",
         Some(CpuBoostMode::Aggressive) => "Aggressive",
         Some(CpuBoostMode::EfficientAggressive) => "Efficient Aggr.",
         None => "Keep Current",
-    }
-}
-
-struct PaintFonts {
-    brand: GdiObjGuard,
-    kpi: GdiObjGuard,
-    section: GdiObjGuard,
-    title: GdiObjGuard,
-    body: GdiObjGuard,
-    small: GdiObjGuard,
-    axis: GdiObjGuard,
-}
-
-impl PaintFonts {
-    fn new(dpi: u32) -> Self {
-        let s = |d: i32| scale_dip(d, dpi);
-        Self {
-            brand: make_font(s(16), FW_BOLD.0 as i32),
-            kpi: make_font(s(26), FW_BOLD.0 as i32),
-            section: make_font(s(9), FW_BOLD.0 as i32),
-            title: make_font(s(12), FW_SEMIBOLD.0 as i32),
-            body: make_font(s(11), FW_NORMAL.0 as i32),
-            small: make_font(s(10), FW_NORMAL.0 as i32),
-            axis: make_font(s(9), FW_NORMAL.0 as i32),
-        }
-    }
-}
-
-struct PaintCtx<'a> {
-    hdc: HDC,
-    dpi: u32,
-    theme: Theme,
-    fonts: &'a PaintFonts,
-    snap: &'a UiSnapshot,
-    hover: Option<UiAction>,
-}
-
-impl PaintCtx<'_> {
-    fn s(&self, dip: i32) -> i32 {
-        scale_dip(dip, self.dpi)
-    }
-
-    #[inline(never)]
-    fn text(
-        &self,
-        font: &GdiObjGuard,
-        text: &str,
-        rect: RECT,
-        color: COLORREF,
-        align: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-    ) {
-        let _f = unsafe { SelectGuard::select(self.hdc, font.0) };
-        draw_text(self.hdc, text, rect, color, align);
     }
 }
 
@@ -727,7 +323,6 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
     );
     y += s(10);
 
-    // USER SCENARIO (4 built-in + 1 Custom Mode row)
     ctx.text(
         &fonts.section,
         "USER SCENARIO",
@@ -749,8 +344,8 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
     } else {
         format!("{} · Click to customize", active_custom.name)
     };
-
     let preset_inactive = !snap.custom_active && snap.active_tab != RightTab::CustomModes;
+
     let scenario_rows = [
         (
             UiAction::SetThermal(ThermalMode::Performance),
@@ -860,7 +455,6 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
     }
 
     y += s(4);
-    // Cooler Boost flat toggle row
     let cb_on = snap
         .ec_telemetry
         .as_ref()
@@ -932,7 +526,6 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
     );
     y += s(10);
 
-    // BATTERY MASTER (single flat segmented bar)
     ctx.text(
         &fonts.section,
         "BATTERY MASTER",
@@ -1046,7 +639,6 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
     );
     y += s(10);
 
-    // SYSTEM & DISPLAY
     ctx.text(
         &fonts.section,
         "SYSTEM & DISPLAY",
@@ -1184,7 +776,6 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
         enabled: true,
     });
 
-    // Sidebar footer
     let foot_y = height - s(44);
     fill_rect(
         hdc,
@@ -1287,8 +878,6 @@ fn paint_right_header(ctx: &PaintCtx<'_>, rx: i32, rw: i32, hits: &mut Vec<HitRe
     let s = |d: i32| ctx.s(d);
 
     let mut ry = s(12);
-
-    // Contextual header: Monitor telemetry by default, Custom Modes editor when selected
     let header_h = s(32);
     match snap.active_tab {
         RightTab::Monitor => {
@@ -1380,7 +969,6 @@ fn paint_right_header(ctx: &PaintCtx<'_>, rx: i32, rw: i32, hits: &mut Vec<HitRe
     );
     ry += s(14);
 
-    // Optional flat alert strip
     if !snap.is_elevated {
         let banner = RECT {
             left: rx,
@@ -1421,6 +1009,22 @@ fn paint_right_header(ctx: &PaintCtx<'_>, rx: i32, rw: i32, hits: &mut Vec<HitRe
             DT_CENTER,
         );
         ry += s(32);
+    } else if let Some(err) = &snap.hw_error {
+        let banner = RECT {
+            left: rx,
+            top: ry,
+            right: rx + rw,
+            bottom: ry + s(24),
+        };
+        draw_round_box(hdc, banner, s(6), theme.warn_bg, theme.warn_bg);
+        ctx.text(
+            &fonts.small,
+            &format!("Hardware unavailable: {err}"),
+            banner,
+            theme.warn_text,
+            DT_CENTER,
+        );
+        ry += s(32);
     }
 
     ry
@@ -1445,8 +1049,12 @@ fn paint_monitor_tab(
         .as_ref()
         .and_then(|t| t.cooler_boost)
         .unwrap_or(false);
+    let ec_missing_label = if snap.is_elevated && snap.hw_error.is_some() {
+        "Unsupported"
+    } else {
+        "EC locked"
+    };
 
-    // Open KPI Strip (3 borderless columns separated by hairlines)
     let kpi_h = s(68);
     let kpi_w = rw / 3;
     let cpu_temp = snap.ec_telemetry.as_ref().and_then(|t| t.cpu_temp_c);
@@ -1465,7 +1073,7 @@ fn paint_monitor_tab(
         Some(c) if c >= 82 => "High load",
         Some(c) if c >= 65 => "Warm",
         Some(_) => "Normal",
-        None => "EC locked",
+        None => ec_missing_label,
     };
 
     ctx.text(
@@ -1531,16 +1139,16 @@ fn paint_monitor_tab(
         theme.muted,
         DT_LEFT,
     );
-    let fan_main = snap
-        .ec_telemetry
-        .as_ref()
-        .and_then(|t| t.fan_rpms.first())
-        .map_or_else(|| "--".to_string(), |r| format!("{r}"));
+    let fan_main = match snap.ec_telemetry.as_ref() {
+        Some(t) => format!("{}", t.fan_rpms.first().copied().unwrap_or(0)),
+        None => "--".to_string(),
+    };
     let fan_sub = match snap.ec_telemetry.as_ref() {
         Some(t) if t.fan_rpms.len() > 1 => format!("RPM · Fan 2: {}", t.fan_rpms[1]),
+        Some(t) if t.fan_rpms.is_empty() => "RPM · Idle (0)".to_string(),
         Some(_) if cb_on => "RPM · Cooler Boost".to_string(),
         Some(_) => "RPM · Auto".to_string(),
-        None => "EC locked".to_string(),
+        None => ec_missing_label.to_string(),
     };
     ctx.text(
         &fonts.kpi,
@@ -1731,17 +1339,14 @@ fn paint_monitor_tab(
         theme.border,
         false,
     );
-    let temp_vals: Vec<f32> = history.cpu_temps.iter().map(|&v| f32::from(v)).collect();
-    let temp_pts = map_series_to_points(&temp_vals, HISTORY_LEN, 25.0, 100.0, plot1);
+    let temp_pts = map_u8_deque_to_points(&history.cpu_temps, HISTORY_LEN, 25.0, 100.0, plot1);
     draw_series(hdc, plot1, &temp_pts, cpu_col, Some(cpu_fill), 2, s(3));
 
     ry += chart_h + chart_gap;
 
     // Chart 2: Fan Speed
-    let f1_slice: Vec<u16> = history.fan1_rpms.iter().copied().collect();
-    let f2_slice: Vec<u16> = history.fan2_rpms.iter().copied().collect();
-    let has_fan2 = f2_slice.iter().any(|&v| v > 0);
-    let rpm_max = compute_rpm_y_max(&f1_slice, &f2_slice);
+    let has_fan2 = history.fan2_rpms.iter().any(|&v| v > 0);
+    let rpm_max = compute_rpm_y_max(&history.fan1_rpms, &history.fan2_rpms);
     ctx.text(
         &fonts.title,
         "Fan Speed",
@@ -1754,7 +1359,7 @@ fn paint_monitor_tab(
         theme.text,
         DT_LEFT,
     );
-    let meta = match (f1_slice.last(), f2_slice.last()) {
+    let meta = match (history.fan1_rpms.back(), history.fan2_rpms.back()) {
         (Some(&r1), Some(&r2)) if has_fan2 => {
             format!("Fan 1: {r1}  ·  Fan 2: {r2} RPM  ·  60s")
         }
@@ -1792,14 +1397,9 @@ fn paint_monitor_tab(
             if step == 0 { theme.border } else { theme.grid },
             step != 0,
         );
-        let label = if val == 0 {
-            "0".to_string()
-        } else {
-            format!("{}k", val / 1000)
-        };
         ctx.text(
             &fonts.axis,
-            &label,
+            &format_rpm_tick(val),
             RECT {
                 left: rx,
                 top: gy - s(7),
@@ -1819,8 +1419,7 @@ fn paint_monitor_tab(
         theme.border,
         false,
     );
-    let f1_vals: Vec<f32> = f1_slice.iter().map(|&v| f32::from(v)).collect();
-    let f1_pts = map_series_to_points(&f1_vals, HISTORY_LEN, 0.0, rpm_max as f32, plot2);
+    let f1_pts = map_u16_deque_to_points(&history.fan1_rpms, HISTORY_LEN, 0.0, rpm_max as f32, plot2);
     let f1_col = if cb_on { theme.danger } else { theme.accent };
     let f1_fill = if cb_on {
         theme.danger_fill
@@ -1829,8 +1428,8 @@ fn paint_monitor_tab(
     };
     draw_series(hdc, plot2, &f1_pts, f1_col, Some(f1_fill), 2, s(3));
     if has_fan2 {
-        let f2_vals: Vec<f32> = f2_slice.iter().map(|&v| f32::from(v)).collect();
-        let f2_pts = map_series_to_points(&f2_vals, HISTORY_LEN, 0.0, rpm_max as f32, plot2);
+        let f2_pts =
+            map_u16_deque_to_points(&history.fan2_rpms, HISTORY_LEN, 0.0, rpm_max as f32, plot2);
         draw_series(hdc, plot2, &f2_pts, theme.green, None, 2, s(3));
     }
 }
@@ -1850,7 +1449,6 @@ fn paint_custom_modes_tab(
     let fonts = ctx.fonts;
     let s = |d: i32| ctx.s(d);
 
-    // Flat 3-slot segmented switcher
     let slot_h = s(34);
     let slot_w = rw / 3;
     let bar_rect = RECT {
@@ -1951,7 +1549,6 @@ fn paint_custom_modes_tab(
             );
         };
 
-    // Row 1: EC Thermal Base
     let t_label = slot.thermal_mode.to_string();
     draw_setting_row(
         ry,
@@ -1978,7 +1575,6 @@ fn paint_custom_modes_tab(
     );
     ry += row_h;
 
-    // Row 2: Cooler Boost
     draw_setting_row(
         ry,
         "Cooler Boost (Max Fan)",
@@ -2016,7 +1612,6 @@ fn paint_custom_modes_tab(
     );
     ry += row_h;
 
-    // Row 3: CPU Turbo Boost
     let b_label = format_boost_short(slot.cpu_boost);
     draw_setting_row(
         ry,
@@ -2043,7 +1638,6 @@ fn paint_custom_modes_tab(
     );
     ry += row_h;
 
-    // Row 4: Display Refresh Rate
     let hz_label = slot
         .refresh_hz
         .map_or_else(|| "Keep Current".to_string(), |h| format!("{h} Hz"));
@@ -2073,7 +1667,6 @@ fn paint_custom_modes_tab(
     );
     ry += row_h;
 
-    // Row 5: Battery Charge Limit
     let cl_label = slot
         .charge_limit
         .map_or_else(|| "Keep Current".to_string(), |l| format!("Limit {l}"));
@@ -2102,7 +1695,6 @@ fn paint_custom_modes_tab(
     );
     ry += row_h + s(16);
 
-    // Action button row
     let btn_h = s(32);
     let gap = s(8);
     let apply_w = s(142);
@@ -2161,13 +1753,7 @@ fn paint_custom_modes_tab(
         },
         theme.border,
     );
-    ctx.text(
-        &fonts.small,
-        "Set as Auto AC",
-        ac_rect,
-        theme.text,
-        DT_CENTER,
-    );
+    ctx.text(&fonts.small, "Set as Auto AC", ac_rect, theme.text, DT_CENTER);
     hits.push(HitRegion {
         rect: ac_rect,
         action: UiAction::AssignCustomToAc,
@@ -2229,8 +1815,6 @@ fn paint_custom_modes_tab(
     });
 
     ry += btn_h + s(20);
-
-    // Auto-switch summary
     ctx.text(
         &fonts.section,
         "ACTIVE AUTO-SWITCH BINDINGS",
@@ -2345,12 +1929,17 @@ pub fn paint_window(
     width: i32,
     height: i32,
     dpi: u32,
+    dark_mode: bool,
+    fonts: &PaintFonts,
     snap: &UiSnapshot,
     history: &TelemetryHistory,
     hover: Option<UiAction>,
 ) -> Vec<HitRegion> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
     let s = |d: i32| scale_dip(d, dpi);
-    let theme = theme_colors(is_dark_mode());
+    let theme = theme_colors(dark_mode);
     let mut hits = Vec::new();
 
     let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(hdc_target)) });
@@ -2362,12 +1951,11 @@ pub fn paint_window(
         let _ = SetBkMode(hdc, TRANSPARENT);
     }
 
-    let fonts = PaintFonts::new(dpi);
     let ctx = PaintCtx {
         hdc,
         dpi,
         theme,
-        fonts: &fonts,
+        fonts,
         snap,
         hover,
     };
@@ -2432,6 +2020,7 @@ pub fn hit_test_region(regions: &[HitRegion], x: i32, y: i32) -> Option<HitRegio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::gdi::{WorkArea, compute_centered_pos};
 
     #[test]
     fn centers_window_inside_work_area() {
@@ -2461,37 +2050,35 @@ mod tests {
     }
 
     #[test]
-    fn auto_scales_rpm_chart_axis_cleanly() {
-        assert_eq!(compute_rpm_y_max(&[], &[]), 4000);
-        assert_eq!(compute_rpm_y_max(&[2900], &[3000]), 4000);
-        assert_eq!(compute_rpm_y_max(&[4500], &[2000]), 6000);
-        assert_eq!(compute_rpm_y_max(&[7619], &[6956]), 8000);
-    }
-
-    #[test]
-    fn maps_history_series_to_right_aligned_plot_points() {
-        let plot = RECT {
-            left: 100,
-            top: 20,
-            right: 500,
-            bottom: 120,
-        };
-        let pts = map_series_to_points(&[25.0, 100.0], 5, 25.0, 100.0, plot);
-        assert_eq!(pts.len(), 2);
-        assert_eq!(pts[0], POINT { x: 400, y: 120 });
-        assert_eq!(pts[1], POINT { x: 500, y: 20 });
-    }
-
-    #[test]
-    fn history_caps_at_sixty_samples() {
-        let mut h = TelemetryHistory::default();
-        for i in 0..80u16 {
-            h.push(Some((i % 90) as u8), &[2000 + i, 2100 + i]);
-        }
-        assert_eq!(h.cpu_temps.len(), HISTORY_LEN);
-        assert_eq!(h.fan1_rpms.len(), HISTORY_LEN);
-        assert_eq!(h.fan2_rpms.len(), HISTORY_LEN);
-        assert_eq!(*h.fan1_rpms.front().unwrap(), 2020);
-        assert_eq!(*h.fan1_rpms.back().unwrap(), 2079);
+    fn hit_test_respects_enabled_flag_and_half_open_bounds() {
+        let regions = [
+            HitRegion {
+                rect: RECT {
+                    left: 10,
+                    top: 20,
+                    right: 50,
+                    bottom: 40,
+                },
+                action: UiAction::Exit,
+                enabled: false,
+            },
+            HitRegion {
+                rect: RECT {
+                    left: 60,
+                    top: 20,
+                    right: 100,
+                    bottom: 40,
+                },
+                action: UiAction::ToggleCoolerBoost,
+                enabled: true,
+            },
+        ];
+        assert!(hit_test_region(&regions, 20, 30).is_none());
+        assert_eq!(
+            hit_test_region(&regions, 60, 20).map(|r| r.action),
+            Some(UiAction::ToggleCoolerBoost)
+        );
+        assert!(hit_test_region(&regions, 100, 30).is_none());
+        assert!(hit_test_region(&regions, 80, 40).is_none());
     }
 }
