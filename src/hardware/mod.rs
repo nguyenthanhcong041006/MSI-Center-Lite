@@ -1,6 +1,8 @@
+pub mod msi_protocol;
 pub mod msi_wmi;
 
 use std::fmt;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HardwareError {
@@ -14,7 +16,10 @@ impl fmt::Display for HardwareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AccessDenied => {
-                write!(f, "access denied (Administrator privileges required for root\\wmi\\MSI_ACPI)")
+                write!(
+                    f,
+                    "access denied (Administrator privileges required for root\\wmi\\MSI_ACPI)"
+                )
             }
             Self::UnsupportedModel(msg) => write!(f, "unsupported model or BIOS: {msg}"),
             Self::WmiFailure(msg) => write!(f, "WMI failure: {msg}"),
@@ -24,6 +29,101 @@ impl fmt::Display for HardwareError {
 }
 
 impl std::error::Error for HardwareError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargeLimit {
+    BestForBattery60,
+    Balanced80,
+    Full100,
+}
+
+impl ChargeLimit {
+    pub fn as_percent(self) -> u8 {
+        match self {
+            Self::BestForBattery60 => 60,
+            Self::Balanced80 => 80,
+            Self::Full100 => 100,
+        }
+    }
+
+    pub fn from_percent(percent: u8) -> Option<Self> {
+        match percent {
+            60 => Some(Self::BestForBattery60),
+            80 => Some(Self::Balanced80),
+            100 => Some(Self::Full100),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ChargeLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}%", self.as_percent())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalMode {
+    SuperBattery,
+    Silent,
+    Balanced,
+    Performance,
+}
+
+impl fmt::Display for ThermalMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SuperBattery => write!(f, "Super Battery"),
+            Self::Silent => write!(f, "Silent"),
+            Self::Balanced => write!(f, "Balanced"),
+            Self::Performance => write!(f, "Performance"),
+        }
+    }
+}
+
+impl FromStr for ThermalMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "super-battery" | "superbattery" => Ok(Self::SuperBattery),
+            "silent" => Ok(Self::Silent),
+            "balanced" => Ok(Self::Balanced),
+            "performance" => Ok(Self::Performance),
+            other => Err(format!(
+                "invalid thermal mode '{other}' (expected super-battery, silent, balanced, or performance)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareCapabilities {
+    pub charge_limit: bool,
+    pub thermal_mode: bool,
+    pub cooler_boost: bool,
+    pub fan_rpm: bool,
+    pub temperature: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsiTelemetry {
+    pub ec_version: String,
+    pub cpu_temp_c: Option<u8>,
+    pub gpu_temp_c: Option<u8>,
+    pub fan_rpms: Vec<u16>,
+    pub charge_limit: Option<ChargeLimit>,
+    pub thermal_mode: Option<ThermalMode>,
+    pub cooler_boost: Option<bool>,
+}
+
+pub trait LaptopHardware {
+    fn capabilities(&self) -> HardwareCapabilities;
+    fn read_telemetry(&self) -> Result<MsiTelemetry, HardwareError>;
+    fn set_charge_limit(&self, limit: ChargeLimit) -> Result<(), HardwareError>;
+    fn set_thermal_mode(&self, mode: ThermalMode) -> Result<(), HardwareError>;
+    fn set_cooler_boost(&self, on: bool) -> Result<(), HardwareError>;
+}
 
 pub type ProbeEntry = (u8, Result<[u8; 32], HardwareError>);
 
@@ -37,6 +137,9 @@ pub struct ProbeReport {
     pub temp_raw: Vec<ProbeEntry>,
     pub device_raw: Vec<ProbeEntry>,
     pub power_raw: Vec<ProbeEntry>,
+    pub ap_raw: Vec<ProbeEntry>,
+    pub bios_raw: Vec<ProbeEntry>,
+    pub data_raw: Vec<ProbeEntry>,
     pub running_msi_services: Vec<String>,
 }
 
@@ -77,7 +180,10 @@ impl ProbeReport {
     pub fn format_report(&self) -> String {
         let mut out = String::new();
         out.push_str("=== msi-center-lite --probe (read-only) ===\n");
-        out.push_str(&format!("Running MSI services: {}\n\n", format_services(&self.running_msi_services)));
+        out.push_str(&format!(
+            "Running MSI services: {}\n\n",
+            format_services(&self.running_msi_services)
+        ));
 
         push_single_entry(&mut out, "Get_EC", &self.ec_raw);
         push_single_entry(&mut out, "Get_WMI", &self.wmi_raw);
@@ -94,6 +200,12 @@ impl ProbeReport {
         push_group(&mut out, "Get_Device", &self.device_raw);
         out.push('\n');
         push_group(&mut out, "Get_Power", &self.power_raw);
+        out.push('\n');
+        push_group(&mut out, "Get_AP", &self.ap_raw);
+        out.push('\n');
+        push_group(&mut out, "Get_BIOS", &self.bios_raw);
+        out.push('\n');
+        push_group(&mut out, "Get_Data", &self.data_raw);
         out
     }
 }

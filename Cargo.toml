@@ -2,12 +2,20 @@
 name = "msi-center-lite"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Ultra-lightweight Rust utility replacing MSI Center on Windows"
+
+[[bin]]
+name = "msi-center-lite"
+path = "src/main.rs"
+test = false
 
 [dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
     "Win32_System_Wmi",
     "Win32_System_Variant",
     "Win32_System_Ole",
@@ -19,6 +27,7 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
