@@ -244,16 +244,41 @@ fn run_task_cli(enable: bool) -> ExitCode {
     }
 }
 
+fn run_gui(force_setup: bool, portable: bool) -> ExitCode {
+    if !portable {
+        let cfg = msi_center_lite::config::load();
+        let need_setup = force_setup
+            || std::env::current_exe().ok().is_some_and(|exe| {
+                msi_center_lite::platform::install::should_run_setup(&exe, cfg.install_dir.as_deref())
+            });
+        if need_setup {
+            match msi_center_lite::ui::setup::run_setup_wizard(cfg.install_dir.as_deref()) {
+                Ok(msi_center_lite::ui::setup::SetupOutcome::InstalledAndLaunched)
+                | Ok(msi_center_lite::ui::setup::SetupOutcome::Canceled) => {
+                    return ExitCode::SUCCESS;
+                }
+                Ok(msi_center_lite::ui::setup::SetupOutcome::RunPortable) => {}
+                Err(err) => {
+                    eprintln!("Setup error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    match msi_center_lite::ui::run(false) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
-        return match msi_center_lite::ui::run(false) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("Error: {err}");
-                ExitCode::FAILURE
-            }
-        };
+        return run_gui(false, false);
     };
 
     if first == "--minimized" {
@@ -264,6 +289,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    if first == "--setup" {
+        return run_gui(true, false);
+    }
+    if first == "--portable" {
+        return run_gui(false, true);
     }
 
     // Attach to parent console so CLI flags print output despite windows subsystem.
@@ -280,7 +311,9 @@ fn main() -> ExitCode {
         "--help" | "-h" => {
             println!(
                 "msi-center-lite {}\nUsage:\n  \
-                 msi-center-lite                                           Launch UI dashboard + tray\n  \
+                 msi-center-lite                                           Launch setup (if not installed) or dashboard\n  \
+                 msi-center-lite --setup                                   Open the Setup wizard (choose drive & Desktop shortcut)\n  \
+                 msi-center-lite --portable                                Run dashboard without showing Setup wizard\n  \
                  msi-center-lite --minimized                               Launch silently in System Tray\n  \
                  msi-center-lite --probe                                   Read-only MSI_ACPI dump\n  \
                  msi-center-lite --status                                  Show Win32 & EC telemetry\n  \

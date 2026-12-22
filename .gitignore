@@ -8,6 +8,9 @@
 *.exp
 *.msi
 *.msix
+*.res
+*.lnk
+SHA256SUMS.txt
 
 # Secrets, env files, signing keys & certificates
 .env

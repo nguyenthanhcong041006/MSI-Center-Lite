@@ -1,4 +1,8 @@
-# msi-center-lite
+<p align="center">
+  <img src="assets/logo.png" width="128" alt="MSI Center Lite Logo" />
+</p>
+
+<h1 align="center">msi-center-lite</h1>
 
 Ultra-lightweight open-source Rust utility replacing **MSI Center / MSI Center Pro** on Windows.
 

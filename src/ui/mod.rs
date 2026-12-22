@@ -1,9 +1,9 @@
 pub mod popup;
+pub mod setup;
 pub mod tray;
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE,
@@ -18,48 +18,46 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PBT_APMPOWERSTATUSCHANGE, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_NOZORDER,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, ICON_BIG, ICON_SMALL, IDC_ARROW, KillTimer, LoadCursorW, MSG,
+    PBT_APMPOWERSTATUSCHANGE, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SIZE_MINIMIZED, SW_HIDE, SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::w;
 
-use crate::config::{self, AppConfig};
+use crate::config::{self, AppConfig, PowerProfileConfig, default_custom_modes};
 use crate::hardware::msi_wmi::{FallbackHardware, MsiHardware, running_msi_services};
-use crate::hardware::{LaptopHardware, ThermalMode};
+use crate::hardware::{ChargeLimit, LaptopHardware, ThermalMode};
 use crate::platform::power::CpuBoostMode;
 use crate::platform::{battery, display, power, startup};
-use crate::profile;
+use crate::profile::{self, ProfileActions};
 
 use self::popup::{
-    HitRegion, POPUP_WIDTH_DIP, UiAction, UiSnapshot, WorkArea, apply_dwm_style,
-    compute_popup_pos, hit_test_region, is_dark_mode, paint_popup, popup_height_dip, scale_dip,
+    HitRegion, RightTab, TelemetryHistory, UiAction, UiSnapshot, WINDOW_HEIGHT_DIP,
+    WINDOW_WIDTH_DIP, WorkArea, apply_dwm_style, compute_centered_pos, hit_test_region,
+    is_dark_mode, paint_window, scale_dip,
 };
-use self::tray::{CMD_AUTOSTART, CMD_ELEVATE, CMD_EXIT, CMD_OPEN, TrayIcon, WM_TRAYICON};
+use self::tray::{
+    CMD_AUTOSTART, CMD_ELEVATE, CMD_EXIT, CMD_OPEN, IconGuard, TrayIcon, WM_TRAYICON,
+};
 
 const TIMER_POLL: usize = 1;
-const POLL_INTERVAL_MS: u32 = 2000;
+const POLL_INTERVAL_MS: u32 = 1000;
 const WM_CLOSE_SELF: u32 = 0x0010;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const VK_ESCAPE: usize = 0x1B;
-const DEACTIVATE_GRACE: Duration = Duration::from_millis(150);
-const REOPEN_SUPPRESS: Duration = Duration::from_millis(250);
-
-fn should_ignore_deactivate(shown_at: Option<Instant>, now: Instant) -> bool {
-    shown_at.is_some_and(|t| now.saturating_duration_since(t) < DEACTIVATE_GRACE)
-}
-
-fn should_suppress_reopen(hidden_at: Option<Instant>, now: Instant) -> bool {
-    hidden_at.is_some_and(|t| now.saturating_duration_since(t) < REOPEN_SUPPRESS)
-}
+const MAIN_WIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0,
+);
 
 struct MutexGuard(HANDLE);
 
@@ -92,7 +90,7 @@ fn acquire_single_instance() -> Option<MutexGuard> {
 
 struct AppState {
     owner_hwnd: HWND,
-    popup_hwnd: HWND,
+    main_hwnd: HWND,
     taskbar_created_msg: u32,
     hw: Box<dyn LaptopHardware>,
     hw_error: Option<String>,
@@ -100,27 +98,34 @@ struct AppState {
     cfg: AppConfig,
     prev_on_ac: Option<bool>,
     snapshot: UiSnapshot,
+    history: TelemetryHistory,
     hit_regions: Vec<HitRegion>,
     hover_action: Option<UiAction>,
+    active_tab: RightTab,
+    custom_active: bool,
+    pre_custom_cooler_boost: Option<bool>,
     tracking_mouse: bool,
     dropdown_open: bool,
-    popup_visible: bool,
-    shown_at: Option<Instant>,
-    hidden_at: Option<Instant>,
+    window_visible: bool,
+    placed_once: bool,
 }
 
 thread_local! {
     // NEVER hold an APP_STATE borrow across Win32 calls that can dispatch window messages.
     static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
-    // Keep TrayIcon separate so Shell_NotifyIconW never conflicts with APP_STATE borrows.
+    // Keep TrayIcon & window icon separate so Shell_NotifyIconW never conflicts with APP_STATE borrows.
     static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    static WINDOW_ICON: RefCell<Option<IconGuard>> = const { RefCell::new(None) };
 }
 
 impl AppState {
-    fn refresh_snapshot(&mut self, note: Option<String>) -> String {
+    fn refresh_snapshot(&mut self, note: Option<String>, record_history: bool) -> String {
         let bat = battery::read_battery();
         let on_ac = bat.as_ref().is_none_or(|b| b.on_ac);
         let ec_telemetry = self.hw.read_telemetry().ok();
+        if record_history && let Some(ref t) = ec_telemetry {
+            self.history.push(t.cpu_temp_c, &t.fan_rpms);
+        }
         let cpu_boost = power::get_cpu_boost(on_ac).ok();
         let (current_hz, supported_hz) = match display::current_and_supported_hz() {
             Ok((c, s)) => (Some(c), s),
@@ -153,6 +158,12 @@ impl AppState {
             auto_switch: self.cfg.auto_switch_ac_dc,
             autostart_enabled,
             status_note: note,
+            active_tab: self.active_tab,
+            custom_modes: self.cfg.custom_modes.clone(),
+            active_custom_idx: self.cfg.active_custom_idx,
+            custom_active: self.custom_active,
+            ac_profile: self.cfg.ac_profile.clone(),
+            dc_profile: self.cfg.dc_profile.clone(),
         };
         tip
     }
@@ -174,128 +185,167 @@ fn update_tray_tooltip(tip: &str) {
     });
 }
 
-fn refresh_state_and_tooltip(note: Option<String>) -> Option<(HWND, bool)> {
+fn refresh_state_and_tooltip(note: Option<String>, record_history: bool) -> Option<(HWND, bool)> {
     let info = APP_STATE.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
             return None;
         };
         let st = opt.as_mut()?;
-        let tip = st.refresh_snapshot(note);
-        Some((tip, st.popup_hwnd, st.popup_visible))
+        let tip = st.refresh_snapshot(note, record_history);
+        Some((tip, st.main_hwnd, st.window_visible))
     })?;
     update_tray_tooltip(&info.0);
     Some((info.1, info.2))
 }
 
-fn show_popup_window() {
+fn show_main_window() {
     let prepared = APP_STATE.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
             return None;
         };
         let st = opt.as_mut()?;
-        let tip = st.refresh_snapshot(None);
-        st.popup_visible = true;
+        let tip = st.refresh_snapshot(None, true);
+        let first_place = !st.placed_once;
+        st.placed_once = true;
+        st.window_visible = true;
         st.hover_action = None;
-        st.shown_at = Some(Instant::now());
-        Some((tip, st.popup_hwnd, popup_height_dip(&st.snapshot)))
+        Some((tip, st.main_hwnd, first_place))
     });
-    let Some((tip, popup_hwnd, height_dip)) = prepared else {
+    let Some((tip, main_hwnd, first_place)) = prepared else {
         return;
     };
 
     update_tray_tooltip(&tip);
+    apply_dwm_style(main_hwnd, is_dark_mode());
 
-    let dpi = unsafe { GetDpiForWindow(popup_hwnd) }.max(96);
-    let width = scale_dip(POPUP_WIDTH_DIP, dpi);
-    let height = scale_dip(height_dip, dpi);
-    let margin = scale_dip(10, dpi);
-
-    let mut pt = POINT::default();
-    let _ = unsafe { GetCursorPos(&mut pt) };
-    let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-    let mut mi = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
+    let dpi = unsafe { GetDpiForWindow(main_hwnd) }.max(96);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: scale_dip(WINDOW_WIDTH_DIP, dpi),
+        bottom: scale_dip(WINDOW_HEIGHT_DIP, dpi),
     };
-    let work = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
-        WorkArea {
-            left: mi.rcWork.left,
-            top: mi.rcWork.top,
-            right: mi.rcWork.right,
-            bottom: mi.rcWork.bottom,
-        }
+    let _ = unsafe { AdjustWindowRectExForDpi(&mut rc, MAIN_WIN_STYLE, false, Default::default(), dpi) };
+    let outer_w = rc.right - rc.left;
+    let outer_h = rc.bottom - rc.top;
+
+    if first_place {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let work = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            WorkArea {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            }
+        } else {
+            WorkArea {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1032,
+            }
+        };
+        let (x, y) = compute_centered_pos(work, outer_w, outer_h);
+        let _ = unsafe { SetWindowPos(main_hwnd, None, x, y, outer_w, outer_h, SWP_NOZORDER) };
     } else {
-        WorkArea {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1032,
-        }
-    };
+        let _ = unsafe {
+            SetWindowPos(main_hwnd, None, 0, 0, outer_w, outer_h, SWP_NOMOVE | SWP_NOZORDER)
+        };
+    }
 
-    let (x, y) = compute_popup_pos(work, pt.x, pt.y, width, height, margin);
-    apply_dwm_style(popup_hwnd, is_dark_mode());
-    let _ = unsafe { SetWindowPos(popup_hwnd, None, x, y, width, height, SWP_NOZORDER) };
-    let _ = unsafe { ShowWindow(popup_hwnd, SW_SHOW) };
-    let _ = unsafe { SetForegroundWindow(popup_hwnd) };
-    let _ = unsafe { InvalidateRect(Some(popup_hwnd), None, false) };
-    let _ = unsafe { SetTimer(Some(popup_hwnd), TIMER_POLL, POLL_INTERVAL_MS, None) };
+    let _ = unsafe { ShowWindow(main_hwnd, SW_SHOWNORMAL) };
+    let _ = unsafe { SetForegroundWindow(main_hwnd) };
+    let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
+    let _ = unsafe { SetTimer(Some(main_hwnd), TIMER_POLL, POLL_INTERVAL_MS, None) };
 }
 
-fn hide_popup_window(from_deactivate: bool) {
+fn hide_main_window() {
     let hwnd_opt = APP_STATE.with(|cell| {
         let Ok(mut opt) = cell.try_borrow_mut() else {
             return None;
         };
         let st = opt.as_mut()?;
-        if !st.popup_visible || (from_deactivate && st.dropdown_open) {
+        if !st.window_visible {
             return None;
         }
-        if from_deactivate && should_ignore_deactivate(st.shown_at, Instant::now()) {
-            return None;
-        }
-        st.popup_visible = false;
+        st.window_visible = false;
         st.hover_action = None;
         st.tracking_mouse = false;
-        st.hidden_at = Some(Instant::now());
-        Some(st.popup_hwnd)
+        Some(st.main_hwnd)
     });
 
-    if let Some(popup_hwnd) = hwnd_opt {
-        let _ = unsafe { KillTimer(Some(popup_hwnd), TIMER_POLL) };
-        let _ = unsafe { ShowWindow(popup_hwnd, SW_HIDE) };
+    if let Some(main_hwnd) = hwnd_opt {
+        let _ = unsafe { KillTimer(Some(main_hwnd), TIMER_POLL) };
+        let _ = unsafe { ShowWindow(main_hwnd, SW_HIDE) };
         trim_working_set();
     }
 }
 
-fn toggle_popup_window() {
-    enum Decision {
-        Hide,
-        Show,
-        Skip,
-    }
-
-    let decision = APP_STATE.with(|cell| {
-        let Ok(opt) = cell.try_borrow() else {
-            return Decision::Skip;
-        };
-        let Some(st) = opt.as_ref() else {
-            return Decision::Skip;
-        };
-        if st.popup_visible {
-            Decision::Hide
-        } else if should_suppress_reopen(st.hidden_at, Instant::now()) {
-            Decision::Skip
-        } else {
-            Decision::Show
-        }
+fn toggle_main_window() {
+    let visible = APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|o| o.as_ref().map(|s| s.window_visible))
+            .unwrap_or(false)
     });
-
-    match decision {
-        Decision::Hide => hide_popup_window(false),
-        Decision::Show => show_popup_window(),
-        Decision::Skip => {}
+    if visible {
+        hide_main_window();
+    } else {
+        show_main_window();
     }
+}
+
+fn apply_profile_actions(actions: &ProfileActions, now_on_ac: bool) -> Option<String> {
+    let mut first_err: Option<String> = None;
+    let ec_err = APP_STATE.with(|cell| {
+        let Ok(opt) = cell.try_borrow() else {
+            return None;
+        };
+        let st = opt.as_ref()?;
+        let mut err_msg = None;
+        if let Some(mode) = actions.thermal_mode
+            && let Err(e) = st.hw.set_thermal_mode(mode)
+        {
+            err_msg = Some(e.to_string());
+        }
+        if let Some(cb) = actions.cooler_boost
+            && let Err(e) = st.hw.set_cooler_boost(cb)
+            && err_msg.is_none()
+        {
+            err_msg = Some(e.to_string());
+        }
+        if let Some(limit) = actions.charge_limit
+            && let Err(e) = st.hw.set_charge_limit(limit)
+            && err_msg.is_none()
+        {
+            err_msg = Some(e.to_string());
+        }
+        err_msg
+    });
+    if ec_err.is_some() {
+        first_err = ec_err;
+    }
+
+    if let Some(boost) = actions.cpu_boost
+        && let Err(e) = power::set_cpu_boost(now_on_ac, boost)
+        && first_err.is_none()
+    {
+        first_err = Some(e);
+    }
+    if let Some(hz) = actions.refresh_hz
+        && let Err(e) = display::set_refresh_rate(hz)
+        && first_err.is_none()
+    {
+        first_err = Some(e);
+    }
+    first_err
 }
 
 fn handle_power_change() {
@@ -309,26 +359,15 @@ fn handle_power_change() {
         };
         let st = opt.as_mut()?;
         let prev = st.prev_on_ac.replace(now_on_ac);
-        let actions = profile::plan_transition(&st.cfg, prev, now_on_ac);
-        if let Some(ref a) = actions
-            && let Some(mode) = a.thermal_mode
-        {
-            let _ = st.hw.set_thermal_mode(mode);
-        }
-        actions
+        profile::plan_transition(&st.cfg, prev, now_on_ac)
     });
 
     if let Some(actions) = plan {
-        if let Some(boost) = actions.cpu_boost {
-            let _ = power::set_cpu_boost(now_on_ac, boost);
-        }
-        if let Some(hz) = actions.refresh_hz {
-            let _ = display::set_refresh_rate(hz);
-        }
+        let _ = apply_profile_actions(&actions, now_on_ac);
     }
 
-    if let Some((popup_hwnd, true)) = refresh_state_and_tooltip(None) {
-        let _ = unsafe { InvalidateRect(Some(popup_hwnd), None, false) };
+    if let Some((main_hwnd, true)) = refresh_state_and_tooltip(None, false) {
+        let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
     }
 }
 
@@ -342,27 +381,36 @@ fn set_dropdown_open(open: bool) {
     });
 }
 
-fn open_refresh_dropdown(anchor_rect: RECT) -> Option<String> {
-    let (popup_hwnd, current_hz, supported_hz) = APP_STATE.with(|cell| {
-        let Ok(opt) = cell.try_borrow() else {
-            return None;
-        };
-        let st = opt.as_ref()?;
-        Some((
-            st.popup_hwnd,
-            st.snapshot.current_hz,
-            st.snapshot.supported_hz.clone(),
-        ))
+fn show_anchor_dropdown(anchor_rect: RECT, items: &[(usize, String, bool)]) -> Option<usize> {
+    let main_hwnd = APP_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|o| o.as_ref().map(|s| s.main_hwnd))
     })?;
-    if supported_hz.is_empty() {
-        return None;
-    }
-
     let mut pt = POINT {
         x: anchor_rect.left,
         y: anchor_rect.bottom + 2,
     };
-    let _ = unsafe { ClientToScreen(popup_hwnd, &mut pt) };
+    let _ = unsafe { ClientToScreen(main_hwnd, &mut pt) };
+
+    set_dropdown_open(true);
+    let selected = tray::show_dropdown_menu(main_hwnd, pt.x, pt.y, items);
+    set_dropdown_open(false);
+    let _ = unsafe { SetForegroundWindow(main_hwnd) };
+    selected
+}
+
+fn open_refresh_dropdown(anchor_rect: RECT) -> Option<String> {
+    let (current_hz, supported_hz) = APP_STATE.with(|cell| {
+        let Ok(opt) = cell.try_borrow() else {
+            return None;
+        };
+        let st = opt.as_ref()?;
+        Some((st.snapshot.current_hz, st.snapshot.supported_hz.clone()))
+    })?;
+    if supported_hz.is_empty() {
+        return None;
+    }
 
     let items: Vec<(usize, String, bool)> = supported_hz
         .iter()
@@ -370,12 +418,7 @@ fn open_refresh_dropdown(anchor_rect: RECT) -> Option<String> {
         .map(|(i, &hz)| (i + 1, format!("{hz} Hz"), current_hz == Some(hz)))
         .collect();
 
-    set_dropdown_open(true);
-    let selected = tray::show_dropdown_menu(popup_hwnd, pt.x, pt.y, &items);
-    set_dropdown_open(false);
-    let _ = unsafe { SetForegroundWindow(popup_hwnd) };
-
-    if let Some(id) = selected
+    if let Some(id) = show_anchor_dropdown(anchor_rect, &items)
         && let Some(&hz) = supported_hz.get(id - 1)
     {
         return display::set_refresh_rate(hz).err();
@@ -384,20 +427,14 @@ fn open_refresh_dropdown(anchor_rect: RECT) -> Option<String> {
 }
 
 fn open_boost_dropdown(anchor_rect: RECT) -> Option<String> {
-    let (popup_hwnd, current_boost, on_ac) = APP_STATE.with(|cell| {
+    let (current_boost, on_ac) = APP_STATE.with(|cell| {
         let Ok(opt) = cell.try_borrow() else {
             return None;
         };
         let st = opt.as_ref()?;
         let on_ac = st.snapshot.battery.as_ref().is_none_or(|b| b.on_ac);
-        Some((st.popup_hwnd, st.snapshot.cpu_boost, on_ac))
+        Some((st.snapshot.cpu_boost, on_ac))
     })?;
-
-    let mut pt = POINT {
-        x: anchor_rect.left,
-        y: anchor_rect.bottom + 2,
-    };
-    let _ = unsafe { ClientToScreen(popup_hwnd, &mut pt) };
 
     let modes = [
         (CpuBoostMode::Disabled, "Disabled"),
@@ -410,12 +447,7 @@ fn open_boost_dropdown(anchor_rect: RECT) -> Option<String> {
         .map(|(i, (m, label))| (i + 1, (*label).to_string(), current_boost == Some(*m)))
         .collect();
 
-    set_dropdown_open(true);
-    let selected = tray::show_dropdown_menu(popup_hwnd, pt.x, pt.y, &items);
-    set_dropdown_open(false);
-    let _ = unsafe { SetForegroundWindow(popup_hwnd) };
-
-    if let Some(id) = selected
+    if let Some(id) = show_anchor_dropdown(anchor_rect, &items)
         && let Some(&(mode, _)) = modes.get(id - 1)
     {
         return power::set_cpu_boost(on_ac, mode).err();
@@ -423,13 +455,21 @@ fn open_boost_dropdown(anchor_rect: RECT) -> Option<String> {
     None
 }
 
+fn mutate_active_custom<F: FnOnce(&mut config::CustomModeConfig)>(f: F) -> Option<String> {
+    APP_STATE.with(|cell| {
+        let Ok(mut opt) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let st = opt.as_mut()?;
+        let idx = st.cfg.active_custom_idx.min(2);
+        f(&mut st.cfg.custom_modes[idx]);
+        config::save(&st.cfg).err()
+    })
+}
+
 fn dispatch_action(action: UiAction, rect: RECT) {
     let mut note = None;
     match action {
-        UiAction::CloseToTray => {
-            hide_popup_window(false);
-            return;
-        }
         UiAction::RelaunchAdmin => {
             if let Ok(()) = startup::relaunch_elevated() {
                 let owner = APP_STATE.with(|cell| {
@@ -446,11 +486,33 @@ fn dispatch_action(action: UiAction, rect: RECT) {
         }
         UiAction::SetThermal(mode) => {
             note = APP_STATE.with(|cell| {
-                let Ok(opt) = cell.try_borrow() else {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
                     return None;
                 };
-                let st = opt.as_ref()?;
-                st.hw.set_thermal_mode(mode).err().map(|e| e.to_string())
+                let st = opt.as_mut()?;
+                let was_custom = st.custom_active;
+                let pre_cb = st.pre_custom_cooler_boost.take();
+                let cur_cb = st
+                    .snapshot
+                    .ec_telemetry
+                    .as_ref()
+                    .and_then(|t| t.cooler_boost)
+                    .unwrap_or(false);
+                st.custom_active = false;
+                st.active_tab = RightTab::Monitor;
+                let mut err_msg = None;
+                if profile::should_disable_cooler_boost_on_leave_custom(was_custom, pre_cb, cur_cb)
+                    && st.hw.capabilities().cooler_boost
+                    && let Err(e) = st.hw.set_cooler_boost(false)
+                {
+                    err_msg = Some(e.to_string());
+                }
+                if let Err(e) = st.hw.set_thermal_mode(mode)
+                    && err_msg.is_none()
+                {
+                    err_msg = Some(e.to_string());
+                }
+                err_msg
             });
         }
         UiAction::ToggleCoolerBoost => {
@@ -523,8 +585,192 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                 note = startup::set_autostart(enable).err();
             }
         }
+        UiAction::SelectTab(tab) => {
+            APP_STATE.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut()
+                    && let Some(st) = opt.as_mut()
+                {
+                    st.active_tab = tab;
+                    st.hover_action = None;
+                }
+            });
+        }
+        UiAction::SelectCustomSlot(idx) => {
+            note = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                st.cfg.active_custom_idx = idx.min(2);
+                config::save(&st.cfg).err()
+            });
+        }
+        UiAction::ApplyActiveCustom => {
+            let prepared = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                let mode = st.cfg.custom_modes[st.cfg.active_custom_idx.min(2)].clone();
+                let on_ac = st.snapshot.battery.as_ref().is_none_or(|b| b.on_ac);
+                if !st.custom_active {
+                    st.pre_custom_cooler_boost = st
+                        .snapshot
+                        .ec_telemetry
+                        .as_ref()
+                        .and_then(|t| t.cooler_boost);
+                }
+                st.custom_active = true;
+                Some((mode.name.clone(), ProfileActions::from_custom_mode(&mode), on_ac))
+            });
+            if let Some((name, actions, on_ac)) = prepared {
+                note = apply_profile_actions(&actions, on_ac)
+                    .or_else(|| Some(format!("Applied {name}")));
+            }
+        }
+        UiAction::OpenCustomThermalDropdown => {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref()
+                        .map(|s| s.cfg.custom_modes[s.cfg.active_custom_idx.min(2)].thermal_mode)
+                })
+            });
+            let choices = [
+                (ThermalMode::Performance, "High Performance"),
+                (ThermalMode::Balanced, "Balanced"),
+                (ThermalMode::Silent, "Silent"),
+                (ThermalMode::SuperBattery, "Super Battery"),
+            ];
+            let items: Vec<(usize, String, bool)> = choices
+                .iter()
+                .enumerate()
+                .map(|(i, (m, label))| (i + 1, (*label).to_string(), cur == Some(*m)))
+                .collect();
+            if let Some(id) = show_anchor_dropdown(rect, &items)
+                && let Some(&(mode, _)) = choices.get(id - 1)
+            {
+                note = mutate_active_custom(|slot| slot.thermal_mode = mode);
+            }
+        }
+        UiAction::ToggleCustomCoolerBoost => {
+            note = mutate_active_custom(|slot| slot.cooler_boost = !slot.cooler_boost);
+        }
+        UiAction::OpenCustomBoostDropdown => {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref()
+                        .map(|s| s.cfg.custom_modes[s.cfg.active_custom_idx.min(2)].cpu_boost)
+                })
+            });
+            let choices = [
+                (None, "Keep Current"),
+                (Some(CpuBoostMode::Disabled), "Disabled"),
+                (Some(CpuBoostMode::Aggressive), "Aggressive"),
+                (Some(CpuBoostMode::EfficientAggressive), "Efficient Aggressive"),
+            ];
+            let items: Vec<(usize, String, bool)> = choices
+                .iter()
+                .enumerate()
+                .map(|(i, (b, label))| (i + 1, (*label).to_string(), cur == Some(*b)))
+                .collect();
+            if let Some(id) = show_anchor_dropdown(rect, &items)
+                && let Some(&(boost, _)) = choices.get(id - 1)
+            {
+                note = mutate_active_custom(|slot| slot.cpu_boost = boost);
+            }
+        }
+        UiAction::OpenCustomHzDropdown => {
+            let info = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref().map(|s| {
+                        (
+                            s.cfg.custom_modes[s.cfg.active_custom_idx.min(2)].refresh_hz,
+                            s.snapshot.supported_hz.clone(),
+                        )
+                    })
+                })
+            });
+            if let Some((cur_hz, supported)) = info {
+                let mut items = vec![(1usize, "Keep Current".to_string(), cur_hz.is_none())];
+                for (i, &hz) in supported.iter().enumerate() {
+                    items.push((i + 2, format!("{hz} Hz"), cur_hz == Some(hz)));
+                }
+                if let Some(id) = show_anchor_dropdown(rect, &items) {
+                    let next_hz = if id == 1 {
+                        None
+                    } else {
+                        supported.get(id - 2).copied()
+                    };
+                    note = mutate_active_custom(|slot| slot.refresh_hz = next_hz);
+                }
+            }
+        }
+        UiAction::OpenCustomChargeDropdown => {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref()
+                        .map(|s| s.cfg.custom_modes[s.cfg.active_custom_idx.min(2)].charge_limit)
+                })
+            });
+            let choices = [
+                (None, "Keep Current"),
+                (Some(ChargeLimit::BestForBattery60), "Limit 60%"),
+                (Some(ChargeLimit::Balanced80), "Limit 80%"),
+                (Some(ChargeLimit::Full100), "Limit 100%"),
+            ];
+            let items: Vec<(usize, String, bool)> = choices
+                .iter()
+                .enumerate()
+                .map(|(i, (l, label))| (i + 1, (*label).to_string(), cur == Some(*l)))
+                .collect();
+            if let Some(id) = show_anchor_dropdown(rect, &items)
+                && let Some(&(limit, _)) = choices.get(id - 1)
+            {
+                note = mutate_active_custom(|slot| slot.charge_limit = limit);
+            }
+        }
+        UiAction::AssignCustomToAc => {
+            note = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                let mode = &st.cfg.custom_modes[st.cfg.active_custom_idx.min(2)];
+                st.cfg.ac_profile = PowerProfileConfig::from_custom_mode(mode);
+                st.cfg.auto_switch_ac_dc = true;
+                let msg = format!("Assigned {} to Auto AC", mode.name);
+                config::save(&st.cfg).err().or(Some(msg))
+            });
+        }
+        UiAction::AssignCustomToDc => {
+            note = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                let mode = &st.cfg.custom_modes[st.cfg.active_custom_idx.min(2)];
+                st.cfg.dc_profile = PowerProfileConfig::from_custom_mode(mode);
+                st.cfg.auto_switch_ac_dc = true;
+                let msg = format!("Assigned {} to Auto Battery", mode.name);
+                config::save(&st.cfg).err().or(Some(msg))
+            });
+        }
+        UiAction::ResetCustomSlot => {
+            note = APP_STATE.with(|cell| {
+                let Ok(mut opt) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let st = opt.as_mut()?;
+                let idx = st.cfg.active_custom_idx.min(2);
+                st.cfg.custom_modes[idx] = default_custom_modes()[idx].clone();
+                let name = st.cfg.custom_modes[idx].name.clone();
+                config::save(&st.cfg)
+                    .err()
+                    .or_else(|| Some(format!("Reset {name} to default")))
+            });
+        }
         UiAction::Exit => {
-            hide_popup_window(false);
+            hide_main_window();
             let owner = APP_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
@@ -537,8 +783,8 @@ fn dispatch_action(action: UiAction, rect: RECT) {
         }
     }
 
-    if let Some((popup_hwnd, true)) = refresh_state_and_tooltip(note) {
-        let _ = unsafe { InvalidateRect(Some(popup_hwnd), None, false) };
+    if let Some((main_hwnd, true)) = refresh_state_and_tooltip(note, false) {
+        let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
     }
 }
 
@@ -572,7 +818,7 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_TRAYICON => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                toggle_popup_window();
+                toggle_main_window();
             } else if ev == WM_RBUTTONUP {
                 let (elevated, autostart) = APP_STATE.with(|cell| {
                     cell.try_borrow()
@@ -591,7 +837,7 @@ unsafe extern "system" fn owner_wnd_proc(
             let cmd = wparam.0 & 0xFFFF;
             let empty = RECT::default();
             match cmd {
-                CMD_OPEN => show_popup_window(),
+                CMD_OPEN => show_main_window(),
                 CMD_AUTOSTART => dispatch_action(UiAction::ToggleAutostart, empty),
                 CMD_ELEVATE => dispatch_action(UiAction::RelaunchAdmin, empty),
                 CMD_EXIT => dispatch_action(UiAction::Exit, empty),
@@ -606,15 +852,15 @@ unsafe extern "system" fn owner_wnd_proc(
             LRESULT(1)
         }
         WM_SETTINGCHANGE => {
-            let popup_info = APP_STATE.with(|cell| {
+            let main_info = APP_STATE.with(|cell| {
                 cell.try_borrow()
                     .ok()
-                    .and_then(|o| o.as_ref().map(|s| (s.popup_hwnd, s.popup_visible)))
+                    .and_then(|o| o.as_ref().map(|s| (s.main_hwnd, s.window_visible)))
             });
-            if let Some((popup_hwnd, visible)) = popup_info {
-                apply_dwm_style(popup_hwnd, is_dark_mode());
+            if let Some((main_hwnd, visible)) = main_info {
+                apply_dwm_style(main_hwnd, is_dark_mode());
                 if visible {
-                    let _ = unsafe { InvalidateRect(Some(popup_hwnd), None, false) };
+                    let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
                 }
             }
             LRESULT(0)
@@ -626,11 +872,12 @@ unsafe extern "system" fn owner_wnd_proc(
         WM_DESTROY => {
             let taken = APP_STATE.with(|cell| cell.borrow_mut().take());
             let _tray = TRAY_ICON.with(|cell| cell.borrow_mut().take());
+            let _icon = WINDOW_ICON.with(|cell| cell.borrow_mut().take());
             if let Some(st) = taken {
-                if st.popup_visible {
-                    let _ = unsafe { KillTimer(Some(st.popup_hwnd), TIMER_POLL) };
+                if st.window_visible {
+                    let _ = unsafe { KillTimer(Some(st.main_hwnd), TIMER_POLL) };
                 }
-                let _ = unsafe { DestroyWindow(st.popup_hwnd) };
+                let _ = unsafe { DestroyWindow(st.main_hwnd) };
             }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -639,7 +886,7 @@ unsafe extern "system" fn owner_wnd_proc(
     }
 }
 
-unsafe extern "system" fn popup_wnd_proc(
+unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -654,12 +901,13 @@ unsafe extern "system" fn popup_wnd_proc(
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
 
             let data = APP_STATE.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|o| o.as_ref().map(|s| (s.snapshot.clone(), s.hover_action)))
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref()
+                        .map(|s| (s.snapshot.clone(), s.history.clone(), s.hover_action))
+                })
             });
-            if let Some((snap, hover)) = data {
-                let regions = paint_popup(hdc, rc.right, rc.bottom, dpi, &snap, hover);
+            if let Some((snap, history, hover)) = data {
+                let regions = paint_window(hdc, rc.right, rc.bottom, dpi, &snap, &history, hover);
                 APP_STATE.with(|cell| {
                     if let Ok(mut opt) = cell.try_borrow_mut()
                         && let Some(st) = opt.as_mut()
@@ -733,21 +981,26 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_POLL
-                && let Some((popup_hwnd, true)) = refresh_state_and_tooltip(None)
+                && let Some((main_hwnd, true)) = refresh_state_and_tooltip(None, true)
             {
-                let _ = unsafe { InvalidateRect(Some(popup_hwnd), None, false) };
+                let _ = unsafe { InvalidateRect(Some(main_hwnd), None, false) };
             }
             LRESULT(0)
         }
-        WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) == WA_INACTIVE as usize {
-                hide_popup_window(true);
-            }
+        WM_CLOSE => {
+            hide_main_window();
             LRESULT(0)
+        }
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                hide_main_window();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_KEYDOWN => {
             if wparam.0 == VK_ESCAPE {
-                hide_popup_window(false);
+                hide_main_window();
             }
             LRESULT(0)
         }
@@ -773,17 +1026,17 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
         lpszClassName: w!("MsiCenterLiteOwner"),
         ..Default::default()
     };
-    let popup_class = WNDCLASSEXW {
+    let main_class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(popup_wnd_proc),
+        lpfnWndProc: Some(main_wnd_proc),
         hInstance: hinst,
         hCursor: cursor.unwrap_or_default(),
-        lpszClassName: w!("MsiCenterLitePopup"),
+        lpszClassName: w!("MsiCenterLiteDashboard"),
         ..Default::default()
     };
     unsafe {
         RegisterClassExW(&owner_class);
-        RegisterClassExW(&popup_class);
+        RegisterClassExW(&main_class);
     }
 
     let owner_hwnd = unsafe {
@@ -804,25 +1057,44 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
     }
     .map_err(|e| format!("CreateWindowExW(owner): {e}"))?;
 
-    let popup_hwnd = unsafe {
+    let main_hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            w!("MsiCenterLitePopup"),
+            Default::default(),
+            w!("MsiCenterLiteDashboard"),
             w!("MSI Center Lite"),
-            WS_POPUP,
+            MAIN_WIN_STYLE,
             0,
             0,
-            POPUP_WIDTH_DIP,
-            568,
-            Some(owner_hwnd),
+            WINDOW_WIDTH_DIP,
+            WINDOW_HEIGHT_DIP,
+            None,
             None,
             Some(hinst),
             None,
         )
     }
-    .map_err(|e| format!("CreateWindowExW(popup): {e}"))?;
+    .map_err(|e| format!("CreateWindowExW(dashboard): {e}"))?;
 
-    apply_dwm_style(popup_hwnd, is_dark_mode());
+    let win_icon = tray::create_tray_icon();
+    unsafe {
+        let _ = SendMessageW(
+            main_hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(win_icon.0.0 as isize)),
+        );
+        let _ = SendMessageW(
+            main_hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(win_icon.0.0 as isize)),
+        );
+    }
+    WINDOW_ICON.with(|cell| {
+        *cell.borrow_mut() = Some(win_icon);
+    });
+
+    apply_dwm_style(main_hwnd, is_dark_mode());
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let elevated = startup::is_elevated();
@@ -854,12 +1126,18 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
         auto_switch: cfg.auto_switch_ac_dc,
         autostart_enabled: false,
         status_note: None,
+        active_tab: RightTab::Monitor,
+        custom_modes: cfg.custom_modes.clone(),
+        active_custom_idx: cfg.active_custom_idx,
+        custom_active: false,
+        ac_profile: cfg.ac_profile.clone(),
+        dc_profile: cfg.dc_profile.clone(),
     };
 
     let initial_tip = APP_STATE.with(|cell| {
         let mut st = AppState {
             owner_hwnd,
-            popup_hwnd,
+            main_hwnd,
             taskbar_created_msg,
             hw,
             hw_error,
@@ -867,15 +1145,18 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
             cfg,
             prev_on_ac,
             snapshot: initial_snapshot,
+            history: TelemetryHistory::default(),
             hit_regions: Vec::new(),
             hover_action: None,
+            active_tab: RightTab::Monitor,
+            custom_active: false,
+            pre_custom_cooler_boost: None,
             tracking_mouse: false,
             dropdown_open: false,
-            popup_visible: false,
-            shown_at: None,
-            hidden_at: None,
+            window_visible: false,
+            placed_once: false,
         };
-        let tip = st.refresh_snapshot(None);
+        let tip = st.refresh_snapshot(None, true);
         *cell.borrow_mut() = Some(st);
         tip
     });
@@ -884,7 +1165,7 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
     if start_minimized {
         trim_working_set();
     } else {
-        show_popup_window();
+        show_main_window();
     }
 
     let mut msg = MSG::default();
@@ -893,33 +1174,4 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
         unsafe { DispatchMessageW(&msg) };
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ignores_deactivate_right_after_opening_and_suppresses_immediate_reopen() {
-        let t0 = Instant::now();
-        assert!(should_ignore_deactivate(
-            Some(t0),
-            t0 + Duration::from_millis(50)
-        ));
-        assert!(!should_ignore_deactivate(
-            Some(t0),
-            t0 + Duration::from_millis(200)
-        ));
-        assert!(!should_ignore_deactivate(None, t0));
-
-        assert!(should_suppress_reopen(
-            Some(t0),
-            t0 + Duration::from_millis(100)
-        ));
-        assert!(!should_suppress_reopen(
-            Some(t0),
-            t0 + Duration::from_millis(300)
-        ));
-        assert!(!should_suppress_reopen(None, t0));
-    }
 }

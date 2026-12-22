@@ -1,18 +1,20 @@
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, HMENU, ICONINFO, IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WM_NULL,
+    HICON, HMENU, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LoadIconW, LoadImageW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu,
+    WM_NULL,
 };
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 pub const WM_TRAYICON: u32 = 0x8000 + 1;
 pub const CMD_OPEN: usize = 1001;
@@ -56,8 +58,24 @@ impl Drop for MenuGuard {
     }
 }
 
-/// Builds a lightweight 32x32 ARGB tray badge icon (falls back to system default icon).
+/// Loads the embedded Win32 icon resource (ID 1 from app.rc), falling back to a procedural badge.
 pub fn create_tray_icon() -> IconGuard {
+    if let Ok(hmod) = unsafe { GetModuleHandleW(None) }
+        && let Ok(handle) = unsafe {
+            LoadImageW(
+                Some(HINSTANCE(hmod.0)),
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE,
+            )
+        }
+        && !handle.is_invalid()
+    {
+        return IconGuard(HICON(handle.0));
+    }
+
     const SIZE: usize = 32;
     let mut pixels = vec![0u32; SIZE * SIZE];
     for y in 0..SIZE {

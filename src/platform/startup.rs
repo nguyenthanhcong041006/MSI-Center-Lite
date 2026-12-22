@@ -1,5 +1,6 @@
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -100,9 +101,17 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enable: bool) -> Result<(), String> {
-    let args = if enable {
+    if enable {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-        let exe_str = exe
+        set_autostart_for_path(true, &exe)
+    } else {
+        set_autostart_for_path(false, Path::new(""))
+    }
+}
+
+pub fn set_autostart_for_path(enable: bool, exe_path: &Path) -> Result<(), String> {
+    let args = if enable {
+        let exe_str = exe_path
             .to_str()
             .ok_or_else(|| "executable path contains non-UTF-8 characters".to_string())?;
         build_schtasks_create_args(exe_str)
@@ -135,7 +144,7 @@ mod tests {
 
     #[test]
     fn quotes_exe_path_with_spaces_for_schtasks_args() {
-        let path = r"C:\Users\THANH CONG\msi-center-lite.exe";
+        let path = r"C:\Users\Test User\msi-center-lite.exe";
         let args = build_schtasks_create_args(path);
         assert!(args.contains(&"/Create".to_string()));
         assert!(args.contains(&"/RL".to_string()));

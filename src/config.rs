@@ -8,19 +8,132 @@ use windows::core::w;
 use crate::hardware::{ChargeLimit, ThermalMode};
 use crate::platform::power::CpuBoostMode;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PowerProfileConfig {
-    pub thermal_mode: Option<ThermalMode>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomModeConfig {
+    pub name: String,
+    pub thermal_mode: ThermalMode,
+    pub cooler_boost: bool,
     pub cpu_boost: Option<CpuBoostMode>,
     pub refresh_hz: Option<u32>,
+    pub charge_limit: Option<ChargeLimit>,
+}
+
+pub fn default_custom_modes() -> [CustomModeConfig; 3] {
+    [
+        CustomModeConfig {
+            name: "Custom 1".to_string(),
+            thermal_mode: ThermalMode::Balanced,
+            cooler_boost: false,
+            cpu_boost: Some(CpuBoostMode::Disabled),
+            refresh_hz: None,
+            charge_limit: Some(ChargeLimit::Balanced80),
+        },
+        CustomModeConfig {
+            name: "Custom 2".to_string(),
+            thermal_mode: ThermalMode::Performance,
+            cooler_boost: true,
+            cpu_boost: Some(CpuBoostMode::Aggressive),
+            refresh_hz: None,
+            charge_limit: Some(ChargeLimit::Balanced80),
+        },
+        CustomModeConfig {
+            name: "Custom 3".to_string(),
+            thermal_mode: ThermalMode::SuperBattery,
+            cooler_boost: false,
+            cpu_boost: Some(CpuBoostMode::Disabled),
+            refresh_hz: None,
+            charge_limit: Some(ChargeLimit::BestForBattery60),
+        },
+    ]
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerProfileConfig {
+    pub thermal_mode: Option<ThermalMode>,
+    pub cooler_boost: Option<bool>,
+    pub cpu_boost: Option<CpuBoostMode>,
+    pub refresh_hz: Option<u32>,
+    pub charge_limit: Option<ChargeLimit>,
+}
+
+impl PowerProfileConfig {
+    pub fn from_custom_mode(mode: &CustomModeConfig) -> Self {
+        Self {
+            thermal_mode: Some(mode.thermal_mode),
+            cooler_boost: Some(mode.cooler_boost),
+            cpu_boost: mode.cpu_boost,
+            refresh_hz: mode.refresh_hz,
+            charge_limit: mode.charge_limit,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = self.thermal_mode {
+            parts.push(t.to_string());
+        }
+        if self.cooler_boost == Some(true) {
+            parts.push("Max Fan".to_string());
+        }
+        if let Some(b) = self.cpu_boost {
+            let s = match b {
+                CpuBoostMode::Disabled => "Boost Off",
+                CpuBoostMode::Aggressive => "Boost Aggr",
+                CpuBoostMode::EfficientAggressive => "Boost Eff",
+            };
+            parts.push(s.to_string());
+        }
+        if let Some(hz) = self.refresh_hz {
+            parts.push(format!("{hz} Hz"));
+        }
+        if let Some(l) = self.charge_limit {
+            parts.push(format!("Cap {l}"));
+        }
+        if parts.is_empty() {
+            "Not configured".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
     pub auto_switch_ac_dc: bool,
     pub ac_profile: PowerProfileConfig,
     pub dc_profile: PowerProfileConfig,
     pub charge_limit: Option<ChargeLimit>,
+    pub custom_modes: [CustomModeConfig; 3],
+    pub active_custom_idx: usize,
+    pub install_dir: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            auto_switch_ac_dc: false,
+            ac_profile: PowerProfileConfig::default(),
+            dc_profile: PowerProfileConfig::default(),
+            charge_limit: None,
+            custom_modes: default_custom_modes(),
+            active_custom_idx: 0,
+            install_dir: None,
+        }
+    }
+}
+
+fn sanitize_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| c != '\n' && c != '\r' && c != '=')
+        .take(20)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn format_thermal(mode: ThermalMode) -> &'static str {
@@ -43,12 +156,25 @@ fn format_boost(mode: CpuBoostMode) -> &'static str {
 pub fn serialize(cfg: &AppConfig) -> String {
     let mut lines = Vec::new();
     lines.push(format!("auto_switch_ac_dc={}", cfg.auto_switch_ac_dc));
+    lines.push(format!(
+        "active_custom_idx={}",
+        cfg.active_custom_idx.min(2)
+    ));
     if let Some(limit) = cfg.charge_limit {
         lines.push(format!("charge_limit={}", limit.as_percent()));
+    }
+    if let Some(dir) = &cfg.install_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!("install_dir={trimmed}"));
+        }
     }
     for (prefix, profile) in [("ac", &cfg.ac_profile), ("dc", &cfg.dc_profile)] {
         if let Some(t) = profile.thermal_mode {
             lines.push(format!("{prefix}.thermal_mode={}", format_thermal(t)));
+        }
+        if let Some(cb) = profile.cooler_boost {
+            lines.push(format!("{prefix}.cooler_boost={cb}"));
         }
         if let Some(b) = profile.cpu_boost {
             lines.push(format!("{prefix}.cpu_boost={}", format_boost(b)));
@@ -56,37 +182,137 @@ pub fn serialize(cfg: &AppConfig) -> String {
         if let Some(hz) = profile.refresh_hz {
             lines.push(format!("{prefix}.refresh_hz={hz}"));
         }
+        if let Some(l) = profile.charge_limit {
+            lines.push(format!("{prefix}.charge_limit={}", l.as_percent()));
+        }
+    }
+    for (idx, mode) in cfg.custom_modes.iter().enumerate() {
+        let p = format!("custom.{idx}");
+        let fallback = format!("Custom {}", idx + 1);
+        lines.push(format!("{p}.name={}", sanitize_name(&mode.name, &fallback)));
+        lines.push(format!(
+            "{p}.thermal_mode={}",
+            format_thermal(mode.thermal_mode)
+        ));
+        lines.push(format!("{p}.cooler_boost={}", mode.cooler_boost));
+        if let Some(b) = mode.cpu_boost {
+            lines.push(format!("{p}.cpu_boost={}", format_boost(b)));
+        }
+        if let Some(hz) = mode.refresh_hz {
+            lines.push(format!("{p}.refresh_hz={hz}"));
+        }
+        if let Some(l) = mode.charge_limit {
+            lines.push(format!("{p}.charge_limit={}", l.as_percent()));
+        }
     }
     lines.join("\n")
 }
 
 pub fn deserialize(text: &str) -> AppConfig {
     let mut cfg = AppConfig::default();
+    let mut custom_cpu_present = [false; 3];
+    let mut custom_hz_present = [false; 3];
+    let mut custom_cl_present = [false; 3];
+    let mut saw_custom_slot = [false; 3];
+
     for line in text.lines() {
         let Some((key, raw_val)) = line.trim().split_once('=') else {
             continue;
         };
+        let key = key.trim();
         let val = raw_val.trim();
-        match key.trim() {
+        match key {
             "auto_switch_ac_dc" => {
                 if let Ok(b) = val.parse::<bool>() {
                     cfg.auto_switch_ac_dc = b;
                 }
             }
+            "active_custom_idx" => {
+                if let Ok(idx) = val.parse::<usize>() {
+                    cfg.active_custom_idx = idx.min(2);
+                }
+            }
             "charge_limit" => {
                 cfg.charge_limit = val.parse::<u8>().ok().and_then(ChargeLimit::from_percent);
             }
+            "install_dir" => {
+                cfg.install_dir = (!val.is_empty()).then(|| val.to_string());
+            }
             "ac.thermal_mode" => cfg.ac_profile.thermal_mode = val.parse().ok(),
+            "ac.cooler_boost" => cfg.ac_profile.cooler_boost = val.parse().ok(),
             "ac.cpu_boost" => cfg.ac_profile.cpu_boost = val.parse().ok(),
             "ac.refresh_hz" => {
                 cfg.ac_profile.refresh_hz = val.parse::<u32>().ok().filter(|&hz| hz > 0);
             }
+            "ac.charge_limit" => {
+                cfg.ac_profile.charge_limit =
+                    val.parse::<u8>().ok().and_then(ChargeLimit::from_percent);
+            }
             "dc.thermal_mode" => cfg.dc_profile.thermal_mode = val.parse().ok(),
+            "dc.cooler_boost" => cfg.dc_profile.cooler_boost = val.parse().ok(),
             "dc.cpu_boost" => cfg.dc_profile.cpu_boost = val.parse().ok(),
             "dc.refresh_hz" => {
                 cfg.dc_profile.refresh_hz = val.parse::<u32>().ok().filter(|&hz| hz > 0);
             }
-            _ => {}
+            "dc.charge_limit" => {
+                cfg.dc_profile.charge_limit =
+                    val.parse::<u8>().ok().and_then(ChargeLimit::from_percent);
+            }
+            _ => {
+                if let Some(rest) = key.strip_prefix("custom.")
+                    && let Some((idx_str, field)) = rest.split_once('.')
+                    && let Ok(idx) = idx_str.parse::<usize>()
+                    && idx < 3
+                {
+                    saw_custom_slot[idx] = true;
+                    let slot = &mut cfg.custom_modes[idx];
+                    match field {
+                        "name" => {
+                            let fallback = format!("Custom {}", idx + 1);
+                            slot.name = sanitize_name(val, &fallback);
+                        }
+                        "thermal_mode" => {
+                            if let Ok(t) = val.parse() {
+                                slot.thermal_mode = t;
+                            }
+                        }
+                        "cooler_boost" => {
+                            if let Ok(b) = val.parse() {
+                                slot.cooler_boost = b;
+                            }
+                        }
+                        "cpu_boost" => {
+                            custom_cpu_present[idx] = true;
+                            slot.cpu_boost = val.parse().ok();
+                        }
+                        "refresh_hz" => {
+                            custom_hz_present[idx] = true;
+                            slot.refresh_hz = val.parse::<u32>().ok().filter(|&hz| hz > 0);
+                        }
+                        "charge_limit" => {
+                            custom_cl_present[idx] = true;
+                            slot.charge_limit =
+                                val.parse::<u8>().ok().and_then(ChargeLimit::from_percent);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // If a custom slot was persisted explicitly, missing optional fields mean "Keep Current" (None).
+    for idx in 0..3 {
+        if saw_custom_slot[idx] {
+            if !custom_cpu_present[idx] {
+                cfg.custom_modes[idx].cpu_boost = None;
+            }
+            if !custom_hz_present[idx] {
+                cfg.custom_modes[idx].refresh_hz = None;
+            }
+            if !custom_cl_present[idx] {
+                cfg.custom_modes[idx].charge_limit = None;
+            }
         }
     }
     cfg
@@ -197,28 +423,49 @@ mod tests {
 
     #[test]
     fn roundtrips_config_serialization_with_defaults_for_missing_fields() {
+        let mut custom = default_custom_modes();
+        custom[0] = CustomModeConfig {
+            name: "Coding Quiet".to_string(),
+            thermal_mode: ThermalMode::Silent,
+            cooler_boost: false,
+            cpu_boost: None,
+            refresh_hz: Some(50),
+            charge_limit: Some(ChargeLimit::Balanced80),
+        };
         let cfg = AppConfig {
             auto_switch_ac_dc: true,
             charge_limit: Some(ChargeLimit::Balanced80),
             ac_profile: PowerProfileConfig {
                 thermal_mode: Some(ThermalMode::Performance),
+                cooler_boost: Some(true),
                 cpu_boost: Some(CpuBoostMode::Aggressive),
                 refresh_hz: Some(60),
+                charge_limit: Some(ChargeLimit::Balanced80),
             },
             dc_profile: PowerProfileConfig {
                 thermal_mode: Some(ThermalMode::SuperBattery),
+                cooler_boost: Some(false),
                 cpu_boost: Some(CpuBoostMode::Disabled),
                 refresh_hz: Some(50),
+                charge_limit: Some(ChargeLimit::BestForBattery60),
             },
+            custom_modes: custom,
+            active_custom_idx: 1,
+            install_dir: Some(r"D:\Apps\MSI Center Lite".to_string()),
         };
         let text = serialize(&cfg);
         assert_eq!(deserialize(&text), cfg);
 
         assert_eq!(deserialize(""), AppConfig::default());
-        let partial = deserialize("auto_switch_ac_dc=true\nbogus=123\ncharge_limit=99\nac.refresh_hz=0");
+        let partial = deserialize(
+            "auto_switch_ac_dc=true\nactive_custom_idx=9\nbogus=123\ncharge_limit=99\nac.refresh_hz=0\ninstall_dir=   ",
+        );
         assert!(partial.auto_switch_ac_dc);
+        assert_eq!(partial.active_custom_idx, 2);
         assert_eq!(partial.charge_limit, None);
+        assert_eq!(partial.install_dir, None);
         assert_eq!(partial.ac_profile.refresh_hz, None);
         assert_eq!(partial.dc_profile, PowerProfileConfig::default());
+        assert_eq!(partial.custom_modes, default_custom_modes());
     }
 }
