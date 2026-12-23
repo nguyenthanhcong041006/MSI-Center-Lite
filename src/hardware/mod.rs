@@ -102,6 +102,7 @@ pub struct HardwareCapabilities {
     pub charge_limit: bool,
     pub thermal_mode: bool,
     pub cooler_boost: bool,
+    pub webcam: bool,
     pub fan_rpm: bool,
     pub temperature: bool,
 }
@@ -115,6 +116,7 @@ pub struct MsiTelemetry {
     pub charge_limit: Option<ChargeLimit>,
     pub thermal_mode: Option<ThermalMode>,
     pub cooler_boost: Option<bool>,
+    pub webcam_enabled: Option<bool>,
 }
 
 pub trait LaptopHardware {
@@ -123,6 +125,7 @@ pub trait LaptopHardware {
     fn set_charge_limit(&self, limit: ChargeLimit) -> Result<(), HardwareError>;
     fn set_thermal_mode(&self, mode: ThermalMode) -> Result<(), HardwareError>;
     fn set_cooler_boost(&self, on: bool) -> Result<(), HardwareError>;
+    fn set_webcam(&self, enabled: bool) -> Result<(), HardwareError>;
 }
 
 pub type ProbeEntry = (u8, Result<[u8; 32], HardwareError>);

@@ -1,6 +1,6 @@
 [package]
 name = "msi-center-lite"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Ultra-lightweight Rust utility replacing MSI Center on Windows"
@@ -14,6 +14,7 @@ test = false
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Wmi",
@@ -27,6 +28,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

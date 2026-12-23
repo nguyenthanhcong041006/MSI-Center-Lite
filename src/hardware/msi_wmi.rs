@@ -28,10 +28,11 @@ use windows::Win32::System::Wmi::{
 use windows::core::{BSTR, HSTRING, IUnknown, Interface, w};
 
 use super::msi_protocol::{
-    EC_REG_COOLER_BOOST, EC_REG_FAN_MODE, EC_REG_SHIFT_MODE, EC_REG_SUPER_BATTERY, EcInfo,
-    ThermalState, charge_limit_reg, encode_charge_limit, encode_cooler_boost, encode_get_data,
-    encode_set_data, encode_thermal_writes, parse_charge_limit, parse_cooler_boost,
-    parse_data_byte, parse_ec_version, parse_fan_rpms, parse_temperatures, parse_thermal_mode,
+    EC_REG_COOLER_BOOST, EC_REG_FAN_MODE, EC_REG_SHIFT_MODE, EC_REG_SUPER_BATTERY, EC_REG_WEBCAM,
+    EcInfo, ThermalState, charge_limit_reg, encode_charge_limit, encode_cooler_boost,
+    encode_get_data, encode_set_data, encode_thermal_writes, encode_webcam, parse_charge_limit,
+    parse_cooler_boost, parse_data_byte, parse_ec_version, parse_fan_rpms, parse_temperatures,
+    parse_thermal_mode, parse_webcam,
 };
 use super::{
     ChargeLimit, HardwareCapabilities, HardwareError, LaptopHardware, MsiTelemetry, ProbeEntry,
@@ -629,6 +630,8 @@ impl<T: WmiTransport> MsiHardware<T> {
                 .and_then(|raw| parse_cooler_boost(&raw)),
         )?
         .is_some();
+        let webcam = opt_or_access_denied(Self::read_reg_from(&transport, EC_REG_WEBCAM))?
+            .is_some_and(|b| b != 0x00 && b != 0xFF);
         let thermal_mode = opt_or_access_denied(
             Self::read_thermal_state_from(&transport).and_then(parse_thermal_mode),
         )?
@@ -641,6 +644,7 @@ impl<T: WmiTransport> MsiHardware<T> {
                 charge_limit,
                 thermal_mode,
                 cooler_boost,
+                webcam,
                 fan_rpm,
                 temperature,
             },
@@ -719,6 +723,16 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
                 .and_then(|raw| parse_cooler_boost(&raw)),
         )?;
 
+        let webcam_enabled = if self.caps.webcam {
+            opt_or_access_denied(
+                self.transport
+                    .invoke_get("Get_Data", Some(encode_get_data(EC_REG_WEBCAM)))
+                    .and_then(|raw| parse_webcam(&raw)),
+            )?
+        } else {
+            None
+        };
+
         let thermal_mode = opt_or_access_denied(
             self.read_thermal_state().and_then(parse_thermal_mode),
         )?;
@@ -731,6 +745,7 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
             charge_limit,
             thermal_mode,
             cooler_boost,
+            webcam_enabled,
         })
     }
 
@@ -797,6 +812,28 @@ impl<T: WmiTransport> LaptopHardware for MsiHardware<T> {
         }
         Ok(())
     }
+
+    fn set_webcam(&self, enabled: bool) -> Result<(), HardwareError> {
+        if !self.caps.webcam {
+            return Err(HardwareError::UnsupportedModel(
+                "webcam register not verified on this EC".to_string(),
+            ));
+        }
+        let current = self.read_reg(EC_REG_WEBCAM)?;
+        let _ = self
+            .transport
+            .invoke_set("Set_Data", encode_webcam(current, enabled))?;
+        let readback_raw = self
+            .transport
+            .invoke_get("Get_Data", Some(encode_get_data(EC_REG_WEBCAM)))?;
+        let readback = parse_webcam(&readback_raw)?;
+        if readback != enabled {
+            return Err(HardwareError::WmiFailure(format!(
+                "webcam readback mismatch: requested {enabled}, EC[0x{EC_REG_WEBCAM:02X}] reported {readback}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub struct FallbackHardware {
@@ -815,6 +852,7 @@ impl LaptopHardware for FallbackHardware {
             charge_limit: false,
             thermal_mode: false,
             cooler_boost: false,
+            webcam: false,
             fan_rpm: false,
             temperature: false,
         }
@@ -833,6 +871,10 @@ impl LaptopHardware for FallbackHardware {
     }
 
     fn set_cooler_boost(&self, _on: bool) -> Result<(), HardwareError> {
+        Err(self.reason.clone())
+    }
+
+    fn set_webcam(&self, _enabled: bool) -> Result<(), HardwareError> {
         Err(self.reason.clone())
     }
 }
@@ -876,6 +918,7 @@ mod tests {
     impl MockTransport {
         fn modern_15() -> Self {
             let mut regs = HashMap::new();
+            regs.insert(0x2E, 0x0B);
             regs.insert(0x98, 0x02);
             regs.insert(0xD2, 0xC0);
             regs.insert(0xD4, 0x0D);
@@ -1144,6 +1187,7 @@ mod tests {
                     "Get_Data" => {
                         let reg = input.unwrap_or([0u8; 32])[0];
                         out[1] = match reg {
+                            0x2E => 0x0B,
                             0xEF => 0xD0,
                             0x98 => 0x02,
                             0xD2 => 0xC0,
@@ -1185,5 +1229,37 @@ mod tests {
             opt_or_access_denied::<u8>(Err(HardwareError::InvalidPayload("bad".to_string()))),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn set_webcam_preserves_other_bits_verifies_readback_and_gates_unmapped_ec() {
+        let hw = MsiHardware::from_transport(MockTransport::modern_15()).expect("init mock");
+        assert!(hw.capabilities().webcam);
+        assert_eq!(hw.read_telemetry().unwrap().webcam_enabled, Some(true));
+
+        hw.set_webcam(false).expect("disable webcam");
+        assert_eq!(*hw.transport.regs.borrow().get(&0x2E).unwrap(), 0x09);
+        assert_eq!(hw.read_telemetry().unwrap().webcam_enabled, Some(false));
+
+        hw.set_webcam(true).expect("enable webcam");
+        assert_eq!(*hw.transport.regs.borrow().get(&0x2E).unwrap(), 0x0B);
+        assert_eq!(hw.read_telemetry().unwrap().webcam_enabled, Some(true));
+
+        let mut bad_mock = MockTransport::modern_15();
+        bad_mock.ignore_writes = true;
+        let bad_hw = MsiHardware::from_transport(bad_mock).expect("init bad mock");
+        assert!(matches!(
+            bad_hw.set_webcam(false),
+            Err(HardwareError::WmiFailure(_))
+        ));
+
+        let unmapped = MockTransport::modern_15();
+        unmapped.regs.borrow_mut().insert(0x2E, 0x00);
+        let unmapped_hw = MsiHardware::from_transport(unmapped).expect("init unmapped");
+        assert!(!unmapped_hw.capabilities().webcam);
+        assert!(matches!(
+            unmapped_hw.set_webcam(false),
+            Err(HardwareError::UnsupportedModel(_))
+        ));
     }
 }

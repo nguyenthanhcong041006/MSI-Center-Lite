@@ -8,6 +8,7 @@ use crate::config::{CustomModeConfig, PowerProfileConfig};
 use crate::hardware::{ChargeLimit, HardwareCapabilities, MsiTelemetry, ThermalMode};
 use crate::platform::battery::BatteryTelemetry;
 use crate::platform::power::CpuBoostMode;
+use crate::platform::sysinfo::{SystemInfo, format_memory_summary};
 use crate::ui::charts::{
     HISTORY_LEN, TelemetryHistory, compute_rpm_y_max, draw_series, format_rpm_tick,
     map_u8_deque_to_points, map_u16_deque_to_points,
@@ -24,6 +25,7 @@ pub const WINDOW_HEIGHT_DIP: i32 = 580;
 pub enum RightTab {
     Monitor,
     CustomModes,
+    SystemInfo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub enum UiAction {
     OpenRefreshDropdown,
     OpenBoostDropdown,
     ToggleAutoSwitch,
+    ToggleMicMute,
+    ToggleWebcam,
     ToggleAutostart,
     Exit,
     SelectTab(RightTab),
@@ -61,6 +65,9 @@ pub struct UiSnapshot {
     pub cpu_boost: Option<CpuBoostMode>,
     pub current_hz: Option<u32>,
     pub supported_hz: Vec<u32>,
+    pub mic_muted: Option<bool>,
+    pub sys_info: SystemInfo,
+    pub install_dir: Option<String>,
     pub auto_switch: bool,
     pub autostart_enabled: bool,
     pub status_note: Option<String>,
@@ -394,7 +401,7 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
             left: pad - s(6),
             top: y,
             right: sidebar_w - pad + s(6),
-            bottom: y + s(33),
+            bottom: y + s(31),
         };
         let (active_bg, active_fg) = if is_custom {
             (theme.amber_fill, theme.amber)
@@ -421,9 +428,9 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
             &title,
             RECT {
                 left: pad + s(8),
-                top: y + s(2),
+                top: y + s(1),
                 right: sidebar_w - pad,
-                bottom: y + s(18),
+                bottom: y + s(17),
             },
             if !enabled {
                 theme.muted
@@ -439,9 +446,9 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
             &sub,
             RECT {
                 left: pad + s(8),
-                top: y + s(17),
+                top: y + s(16),
                 right: sidebar_w - pad,
-                bottom: y + s(30),
+                bottom: y + s(29),
             },
             theme.muted,
             DT_LEFT,
@@ -451,10 +458,10 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
             action,
             enabled,
         });
-        y += s(35);
+        y += s(33);
     }
 
-    y += s(4);
+    y += s(2);
     let cb_on = snap
         .ec_telemetry
         .as_ref()
@@ -691,7 +698,7 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
         action: UiAction::OpenRefreshDropdown,
         enabled: hz_enabled,
     });
-    y += s(32);
+    y += s(30);
 
     ctx.text(
         &fonts.body,
@@ -733,7 +740,7 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
         action: UiAction::OpenBoostDropdown,
         enabled: boost_enabled,
     });
-    y += s(32);
+    y += s(30);
 
     let auto_rect = RECT {
         left: pad - s(6),
@@ -775,6 +782,76 @@ fn paint_sidebar(ctx: &PaintCtx<'_>, sidebar_w: i32, height: i32, hits: &mut Vec
         action: UiAction::ToggleAutoSwitch,
         enabled: true,
     });
+    y += s(34);
+
+    // Side-by-side hardware privacy toggles: Mic (Core Audio) & Webcam (EC 0x2E lock)
+    let gap = s(6);
+    let pill_w = (col_w - gap) / 2;
+    let pill_h = s(28);
+    let mic_enabled = snap.mic_muted.is_some();
+    let mic_muted = snap.mic_muted.unwrap_or(false);
+    let cam_enabled = snap.caps.webcam && snap.ec_telemetry.as_ref().and_then(|t| t.webcam_enabled).is_some();
+    let cam_off = snap
+        .ec_telemetry
+        .as_ref()
+        .and_then(|t| t.webcam_enabled)
+        .is_some_and(|on| !on);
+
+    let privacy_pills = [
+        (
+            RECT {
+                left: pad,
+                top: y,
+                right: pad + pill_w,
+                bottom: y + pill_h,
+            },
+            UiAction::ToggleMicMute,
+            mic_enabled,
+            mic_muted,
+            match snap.mic_muted {
+                Some(true) => "Mic: Muted",
+                Some(false) => "Mic: On",
+                None => "Mic: n/a",
+            },
+        ),
+        (
+            RECT {
+                left: pad + pill_w + gap,
+                top: y,
+                right: sidebar_w - pad,
+                bottom: y + pill_h,
+            },
+            UiAction::ToggleWebcam,
+            cam_enabled,
+            cam_off,
+            if !cam_enabled {
+                "Cam: n/a"
+            } else if cam_off {
+                "Cam: Locked"
+            } else {
+                "Cam: On"
+            },
+        ),
+    ];
+    for (r, act, enabled, locked, label) in privacy_pills {
+        let is_hover = enabled && hover == Some(act);
+        let (fill, stroke, fg) = if !enabled {
+            (theme.control_bg, theme.border, theme.muted)
+        } else if locked {
+            (theme.danger_fill, theme.danger, theme.danger)
+        } else if is_hover {
+            (theme.hover, theme.accent, theme.text)
+        } else {
+            (theme.control_bg, theme.border, theme.text)
+        };
+        draw_round_box(hdc, r, s(5), fill, stroke);
+        ctx.text(&fonts.axis, label, r, fg, DT_CENTER);
+        hits.push(HitRegion {
+            rect: r,
+            action: act,
+            enabled,
+        });
+    }
 
     let foot_y = height - s(44);
     fill_rect(
@@ -887,29 +964,57 @@ fn paint_right_header(ctx: &PaintCtx<'_>, rx: i32, rw: i32, hits: &mut Vec<HitRe
                 RECT {
                     left: rx,
                     top: ry,
-                    right: rx + rw / 2,
+                    right: rx + rw - s(130),
                     bottom: ry + header_h,
                 },
                 theme.text,
                 DT_LEFT,
             );
-            ctx.text(
-                &fonts.axis,
-                "Live EC & Battery Telemetry",
-                RECT {
-                    left: rx + rw / 2,
-                    top: ry,
-                    right: rx + rw,
-                    bottom: ry + header_h,
+            let action = UiAction::SelectTab(RightTab::SystemInfo);
+            let info_rect = RECT {
+                left: rx + rw - s(112),
+                top: ry + s(3),
+                right: rx + rw,
+                bottom: ry + header_h - s(3),
+            };
+            let is_hover = hover == Some(action);
+            draw_round_box(
+                hdc,
+                info_rect,
+                s(5),
+                if is_hover {
+                    theme.hover
+                } else {
+                    theme.control_bg
                 },
-                theme.muted,
-                DT_RIGHT,
+                if is_hover {
+                    theme.accent
+                } else {
+                    theme.border
+                },
             );
+            ctx.text(
+                &fonts.small,
+                "System Info",
+                info_rect,
+                if is_hover { theme.accent } else { theme.text },
+                DT_CENTER,
+            );
+            hits.push(HitRegion {
+                rect: info_rect,
+                action,
+                enabled: true,
+            });
         }
-        RightTab::CustomModes => {
+        RightTab::CustomModes | RightTab::SystemInfo => {
+            let title = if snap.active_tab == RightTab::CustomModes {
+                "Custom Modes"
+            } else {
+                "System Information"
+            };
             ctx.text(
                 &fonts.title,
-                "Custom Modes",
+                title,
                 RECT {
                     left: rx,
                     top: ry,
@@ -1923,6 +2028,157 @@ fn paint_bottom_strip(ctx: &PaintCtx<'_>, rx: i32, rw: i32, bot_y: i32) {
     );
 }
 
+#[inline(never)]
+fn paint_system_info_tab(ctx: &PaintCtx<'_>, rx: i32, mut ry: i32, rw: i32) {
+    let hdc = ctx.hdc;
+    let theme = ctx.theme;
+    let snap = ctx.snap;
+    let fonts = ctx.fonts;
+    let s = |d: i32| ctx.s(d);
+    let info = &snap.sys_info;
+    let label_w = s(144);
+    let row_h = s(30);
+
+    let draw_kv_section = |top: &mut i32, heading: &str, rows: &[(&str, String)]| {
+        ctx.text(
+            &fonts.section,
+            heading,
+            RECT {
+                left: rx,
+                top: *top,
+                right: rx + rw,
+                bottom: *top + s(16),
+            },
+            theme.accent,
+            DT_LEFT,
+        );
+        *top += s(20);
+        for (k, v) in rows {
+            ctx.text(
+                &fonts.small,
+                k,
+                RECT {
+                    left: rx,
+                    top: *top,
+                    right: rx + label_w,
+                    bottom: *top + row_h - 1,
+                },
+                theme.muted,
+                DT_LEFT,
+            );
+            ctx.text(
+                &fonts.small,
+                v,
+                RECT {
+                    left: rx + label_w,
+                    top: *top,
+                    right: rx + rw,
+                    bottom: *top + row_h - 1,
+                },
+                theme.text,
+                DT_LEFT,
+            );
+            fill_rect(
+                hdc,
+                RECT {
+                    left: rx,
+                    top: *top + row_h - 1,
+                    right: rx + rw,
+                    bottom: *top + row_h,
+                },
+                theme.border,
+            );
+            *top += row_h;
+        }
+        *top += s(18);
+    };
+
+    let bios_val = if info.bios_date.is_empty() {
+        info.bios_version.clone()
+    } else {
+        format!("{} ({})", info.bios_version, info.bios_date)
+    };
+    let ec_val = snap
+        .ec_telemetry
+        .as_ref()
+        .map(|t| t.ec_version.clone())
+        .unwrap_or_else(|| {
+            if snap.is_elevated {
+                "Unavailable".to_string()
+            } else {
+                "Requires Admin".to_string()
+            }
+        });
+    let webcam_val = match snap.ec_telemetry.as_ref().and_then(|t| t.webcam_enabled) {
+        Some(true) => "Enabled (EC unlocked)".to_string(),
+        Some(false) => "Disabled (EC hardware lock)".to_string(),
+        None => "n/a".to_string(),
+    };
+    let mic_val = match snap.mic_muted {
+        Some(true) => "Muted (Core Audio)".to_string(),
+        Some(false) => "Active".to_string(),
+        None => "No capture device".to_string(),
+    };
+    let install_val = match &snap.install_dir {
+        Some(d) => d.clone(),
+        None => "Portable mode".to_string(),
+    };
+
+    let device_rows = [
+        ("Model", format!("{} · {}", info.manufacturer, info.model)),
+        ("Motherboard", info.motherboard.clone()),
+        ("BIOS Version", bios_val),
+        ("EC Firmware", ec_val),
+        ("Webcam (EC 0x2E)", webcam_val),
+        ("Microphone", mic_val),
+    ];
+    draw_kv_section(&mut ry, "DEVICE & FIRMWARE", &device_rows);
+
+    let cpu_val = if info.logical_cores > 0 {
+        format!("{} ({} threads)", info.cpu_name, info.logical_cores)
+    } else {
+        info.cpu_name.clone()
+    };
+    let gpu_val = if info.gpus.is_empty() {
+        "n/a".to_string()
+    } else {
+        info.gpus.join(" · ")
+    };
+    let bat_val = match &snap.battery {
+        Some(b) => {
+            let cap = match (b.full_mwh, b.design_mwh) {
+                (Some(f), Some(d)) => format!("{:.1} / {:.1} Wh", f as f32 / 1000.0, d as f32 / 1000.0),
+                _ => format!("{}%", b.percent),
+            };
+            let wear = b
+                .wear_percent
+                .map(|w| format!(" · Wear {w:.1}%"))
+                .unwrap_or_default();
+            let lim = snap
+                .ec_telemetry
+                .as_ref()
+                .and_then(|t| t.charge_limit)
+                .map(|l| format!(" · Limit {l}"))
+                .unwrap_or_default();
+            format!("{cap}{wear}{lim}")
+        }
+        None => "No battery detected".to_string(),
+    };
+    let hw_rows = [
+        ("Processor", cpu_val),
+        ("Graphics", gpu_val),
+        (
+            "Memory",
+            format_memory_summary(info.ram_used_mb, info.ram_total_mb, info.ram_load_pct),
+        ),
+        ("Display", info.display_mode.clone()),
+        ("Operating System", info.os_display.clone()),
+        ("Battery Health", bat_val),
+        ("Install Path", install_val),
+    ];
+    draw_kv_section(&mut ry, "HARDWARE & SYSTEM", &hw_rows);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_window(
     hdc_target: HDC,
@@ -2003,6 +2259,7 @@ pub fn paint_window(
     match snap.active_tab {
         RightTab::Monitor => paint_monitor_tab(&ctx, history, rx, ry, rw, bot_y),
         RightTab::CustomModes => paint_custom_modes_tab(&ctx, rx, ry, rw, &mut hits),
+        RightTab::SystemInfo => paint_system_info_tab(&ctx, rx, ry, rw),
     }
 
     paint_bottom_strip(&ctx, rx, rw, bot_y);

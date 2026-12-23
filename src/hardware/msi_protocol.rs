@@ -5,6 +5,9 @@ const FAN_CHANNELS: usize = 4;
 
 // EC register offsets verified from Modern 15 A11MU (1552EMS1.118) captures
 // and cross-checked with BeardOverflow/msi-ec CONF_G2_0.
+pub const EC_REG_WEBCAM: u8 = 0x2E;
+const WEBCAM_ENABLE_BIT: u8 = 0x02;
+
 pub const EC_REG_COOLER_BOOST: u8 = 0x98;
 pub const COOLER_BOOST_BIT: u8 = 0x80;
 
@@ -186,6 +189,20 @@ pub fn encode_charge_limit_byte(limit: ChargeLimit) -> u8 {
 
 pub fn encode_charge_limit(reg: u8, limit: ChargeLimit) -> [u8; 32] {
     encode_set_data(reg, encode_charge_limit_byte(limit))
+}
+
+pub fn parse_webcam(raw: &[u8; 32]) -> Result<bool, HardwareError> {
+    validate_response(raw, "Get_Data[0x2E]")?;
+    Ok((raw[1] & WEBCAM_ENABLE_BIT) != 0)
+}
+
+pub fn encode_webcam(current_byte: u8, enabled: bool) -> [u8; 32] {
+    let next = if enabled {
+        current_byte | WEBCAM_ENABLE_BIT
+    } else {
+        current_byte & !WEBCAM_ENABLE_BIT
+    };
+    encode_set_data(EC_REG_WEBCAM, next)
 }
 
 pub fn parse_cooler_boost(raw: &[u8; 32]) -> Result<bool, HardwareError> {
@@ -417,6 +434,32 @@ mod tests {
         let enc_off = encode_cooler_boost(0x82, false);
         assert_eq!(enc_off[0], EC_REG_COOLER_BOOST);
         assert_eq!(enc_off[1], 0x02);
+    }
+
+    #[test]
+    fn parses_and_encodes_webcam_preserving_other_bits() {
+        // Verified captured states from Modern 15 A11MU: 0x0B = ON, 0x09 = OFF.
+        let on_raw = encode_set_data(0x01, 0x0B);
+        let off_raw = encode_set_data(0x01, 0x09);
+        assert_eq!(parse_webcam(&on_raw), Ok(true));
+        assert_eq!(parse_webcam(&off_raw), Ok(false));
+
+        let enc_off = encode_webcam(0x0B, false);
+        assert_eq!(enc_off[0], EC_REG_WEBCAM);
+        assert_eq!(enc_off[1], 0x09);
+
+        let enc_on = encode_webcam(0x09, true);
+        assert_eq!(enc_on[0], EC_REG_WEBCAM);
+        assert_eq!(enc_on[1], 0x0B);
+
+        assert!(matches!(
+            parse_webcam(&[0x00; 32]),
+            Err(HardwareError::InvalidPayload(_))
+        ));
+        assert!(matches!(
+            parse_webcam(&[0xFF; 32]),
+            Err(HardwareError::InvalidPayload(_))
+        ));
     }
 
     #[test]

@@ -40,7 +40,7 @@ use crate::config::{self, AppConfig, PowerProfileConfig, default_custom_modes};
 use crate::hardware::msi_wmi::{FallbackHardware, MsiHardware, running_msi_services};
 use crate::hardware::{ChargeLimit, HardwareCapabilities, LaptopHardware, ThermalMode};
 use crate::platform::power::CpuBoostMode;
-use crate::platform::{battery, display, power, startup};
+use crate::platform::{audio, battery, display, power, startup, sysinfo};
 use crate::profile::{self, ProfileActions};
 
 use self::charts::TelemetryHistory;
@@ -121,6 +121,8 @@ struct AppState {
     is_elevated: bool,
     dark_mode: bool,
     autostart_enabled: bool,
+    sys_info: sysinfo::SystemInfo,
+    install_dir: Option<String>,
     cached_fonts: Option<(u32, PaintFonts)>,
     poll_tick_count: u32,
     cfg: AppConfig,
@@ -187,6 +189,7 @@ fn sync_ui_snapshot(note: Option<String>) -> Option<(HWND, bool)> {
         st.snapshot.custom_active = st.custom_active;
         st.snapshot.auto_switch = st.cfg.auto_switch_ac_dc;
         st.snapshot.autostart_enabled = st.autostart_enabled;
+        st.snapshot.sys_info = st.sys_info.clone();
         st.snapshot.ac_profile = st.cfg.ac_profile.clone();
         st.snapshot.dc_profile = st.cfg.dc_profile.clone();
         st.snapshot.status_note = note;
@@ -215,6 +218,7 @@ fn poll_telemetry(
     let on_ac = bat.as_ref().is_none_or(|b| b.on_ac);
     let ec_telemetry = read_hw_telemetry();
     let cpu_boost = power::get_cpu_boost(on_ac).ok();
+    let mic_muted = audio::get_mic_muted();
     let disp = refresh_display.then(|| display::current_and_supported_hz().ok());
     let services = refresh_services.then(running_msi_services);
     let autostart = refresh_autostart.then(startup::is_autostart_enabled);
@@ -235,6 +239,12 @@ fn poll_telemetry(
         if let Some(a) = autostart {
             st.autostart_enabled = a;
         }
+        if refresh_display {
+            sysinfo::refresh_display_mode(&mut st.sys_info);
+        }
+        if st.active_tab == RightTab::SystemInfo {
+            sysinfo::refresh_memory(&mut st.sys_info);
+        }
         let (current_hz, supported_hz) = match disp {
             Some(Some((c, s))) => (Some(c), s),
             Some(None) => (None, Vec::new()),
@@ -252,6 +262,9 @@ fn poll_telemetry(
             cpu_boost,
             current_hz,
             supported_hz,
+            mic_muted,
+            sys_info: st.sys_info.clone(),
+            install_dir: st.install_dir.clone(),
             auto_switch: st.cfg.auto_switch_ac_dc,
             autostart_enabled: st.autostart_enabled,
             status_note: note,
@@ -646,6 +659,61 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                 config::save(&st.cfg).err()
             });
         }
+        UiAction::ToggleMicMute => {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|o| o.as_ref().and_then(|s| s.snapshot.mic_muted))
+            });
+            if let Some(muted) = cur {
+                note = audio::set_mic_muted(!muted).err().or_else(|| {
+                    Some(
+                        if !muted {
+                            "Microphone muted"
+                        } else {
+                            "Microphone unmuted"
+                        }
+                        .to_string(),
+                    )
+                });
+                need_poll = true;
+            }
+        }
+        UiAction::ToggleWebcam => {
+            let cur = APP_STATE.with(|cell| {
+                cell.try_borrow().ok().and_then(|o| {
+                    o.as_ref().and_then(|s| {
+                        s.snapshot
+                            .ec_telemetry
+                            .as_ref()
+                            .and_then(|t| t.webcam_enabled)
+                    })
+                })
+            });
+            if let Some(enabled) = cur {
+                note = HARDWARE
+                    .with(|cell| {
+                        let Ok(opt) = cell.try_borrow() else {
+                            return None;
+                        };
+                        opt.as_ref()?
+                            .set_webcam(!enabled)
+                            .err()
+                            .map(|e| e.to_string())
+                    })
+                    .or_else(|| {
+                        Some(
+                            if !enabled {
+                                "Webcam enabled (EC)"
+                            } else {
+                                "Webcam locked (EC hardware off)"
+                            }
+                            .to_string(),
+                        )
+                    });
+                need_poll = true;
+            }
+        }
         UiAction::ToggleAutostart => {
             let target = APP_STATE.with(|cell| {
                 cell.try_borrow()
@@ -664,6 +732,10 @@ fn dispatch_action(action: UiAction, rect: RECT) {
                 {
                     st.active_tab = tab;
                     st.hover_action = None;
+                    if tab == RightTab::SystemInfo {
+                        sysinfo::refresh_memory(&mut st.sys_info);
+                        sysinfo::refresh_display_mode(&mut st.sys_info);
+                    }
                 }
             });
         }
@@ -1278,6 +1350,8 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
     });
 
     let cfg = config::load();
+    let install_dir = config::load_install_dir();
+    let sys_info = sysinfo::read_system_info();
     let prev_on_ac = battery::read_battery().map(|b| b.on_ac);
     let tray = TrayIcon::add(owner_hwnd, "MSI Center Lite");
     TRAY_ICON.with(|cell| {
@@ -1294,6 +1368,9 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
         cpu_boost: None,
         current_hz: None,
         supported_hz: Vec::new(),
+        mic_muted: None,
+        sys_info: sys_info.clone(),
+        install_dir: install_dir.clone(),
         auto_switch: cfg.auto_switch_ac_dc,
         autostart_enabled: false,
         status_note: None,
@@ -1315,6 +1392,8 @@ pub fn run(start_minimized: bool) -> Result<(), String> {
             is_elevated: elevated,
             dark_mode: dark,
             autostart_enabled: false,
+            sys_info,
+            install_dir,
             cached_fonts: None,
             poll_tick_count: 0,
             cfg,

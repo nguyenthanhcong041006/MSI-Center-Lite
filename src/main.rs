@@ -13,7 +13,7 @@ use msi_center_lite::hardware::msi_wmi::{MsiHardware, MsiWmiClient, running_msi_
 use msi_center_lite::hardware::{
     ChargeLimit, HardwareError, LaptopHardware, ThermalMode, format_services,
 };
-use msi_center_lite::platform::{battery, display, power, startup};
+use msi_center_lite::platform::{audio, battery, display, power, startup};
 
 fn print_hw_error(err: &HardwareError) {
     let services = running_msi_services();
@@ -90,6 +90,14 @@ fn print_platform_status() -> bool {
         Ok((cur, list)) => println!("Display Hz:   {cur} Hz (supported: {list:?})"),
         Err(e) => println!("Display Hz:   unavailable ({e})"),
     }
+    println!(
+        "Microphone:   {}",
+        match audio::get_mic_muted() {
+            Some(true) => "Muted",
+            Some(false) => "Active",
+            None => "n/a",
+        }
+    );
     println!();
     on_ac
 }
@@ -154,6 +162,11 @@ fn run_status_cli() -> ExitCode {
         "Cooler Boost: {}",
         tel.cooler_boost
             .map_or("unknown", |on| if on { "ON" } else { "OFF" })
+    );
+    println!(
+        "Webcam (EC):  {}",
+        tel.webcam_enabled
+            .map_or("unknown", |on| if on { "ON" } else { "OFF (locked)" })
     );
     println!("MSI services: {}", format_services(&services));
     ExitCode::SUCCESS
@@ -226,6 +239,52 @@ fn run_cooler_boost_cli(val: Option<&str>) -> ExitCode {
         }
         Err(err) => {
             print_hw_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_webcam_cli(val: Option<&str>) -> ExitCode {
+    let on = match val {
+        Some("on") => true,
+        Some("off") => false,
+        _ => {
+            eprintln!("Usage: msi-center-lite --webcam <on|off>");
+            return ExitCode::FAILURE;
+        }
+    };
+    warn_if_msi_services_running();
+    match MsiHardware::connect().and_then(|hw| hw.set_webcam(on)) {
+        Ok(()) => {
+            println!(
+                "Webcam (EC 0x2E) turned {} (verified via readback).",
+                if on { "ON" } else { "OFF (hardware locked)" }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            print_hw_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_mic_cli(val: Option<&str>) -> ExitCode {
+    let on = match val {
+        Some("on") => true,
+        Some("off") => false,
+        _ => {
+            eprintln!("Usage: msi-center-lite --mic <on|off>");
+            return ExitCode::FAILURE;
+        }
+    };
+    match audio::set_mic_muted(!on) {
+        Ok(()) => {
+            println!("Microphone turned {}.", if on { "ON" } else { "OFF (muted)" });
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -316,6 +375,8 @@ fn main() -> ExitCode {
         "--charge-limit" => run_charge_limit_cli(args.next().as_deref()),
         "--mode" => run_mode_cli(args.next().as_deref()),
         "--cooler-boost" => run_cooler_boost_cli(args.next().as_deref()),
+        "--webcam" => run_webcam_cli(args.next().as_deref()),
+        "--mic" => run_mic_cli(args.next().as_deref()),
         "--install-task" => run_task_cli(true),
         "--uninstall-task" => run_task_cli(false),
         "--help" | "-h" => {
@@ -330,6 +391,8 @@ fn main() -> ExitCode {
                  msi-center-lite --charge-limit <60|80|100>                Set battery charge limit\n  \
                  msi-center-lite --mode <super-battery|silent|balanced|performance>\n  \
                  msi-center-lite --cooler-boost <on|off>                   Toggle Cooler Boost\n  \
+                 msi-center-lite --webcam <on|off>                         EC hardware lock/unlock webcam\n  \
+                 msi-center-lite --mic <on|off>                            Mute/unmute default microphone\n  \
                  msi-center-lite --install-task                            Enable elevated autostart\n  \
                  msi-center-lite --uninstall-task                          Remove autostart task",
                 env!("CARGO_PKG_VERSION")
